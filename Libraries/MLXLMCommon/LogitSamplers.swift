@@ -405,16 +405,18 @@ public struct DRYProcessor: LogitProcessor {
             let next = fromEnd(n - 2 - i)
             longest[next] = max(longest[next] ?? 0, repeats[i])
         }
+        // With nothing allowed, the empty match before the first token counts too.
+        if allowedLength == 0 {
+            longest[tokens[0]] = longest[tokens[0]] ?? 0
+        }
 
-        // Keep base^exponent finite.
-        let maxExponent =
-            settings.base > 1
-            ? Int(min(log(Float.greatestFiniteMagnitude) / log(settings.base), Float(Int32.max)))
-            : Int.max
+        // Computed in Double and capped, so a long repeat gets the largest finite penalty.
         var penalties: [Int: Float] = [:]
         for (token, length) in longest where !isBreaker(token) {
-            let exponent = min(length - allowedLength, maxExponent)
-            penalties[token] = settings.multiplier * pow(settings.base, Float(exponent))
+            let penalty =
+                Double(settings.multiplier)
+                * pow(Double(settings.base), Double(length - allowedLength))
+            penalties[token] = Float(min(penalty, Double(Float.greatestFiniteMagnitude)))
         }
         return penalties
     }

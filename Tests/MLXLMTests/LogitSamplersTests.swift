@@ -60,6 +60,7 @@ final class LogitSamplersTests: XCTestCase {
                 guard length >= settings.allowedLength else { continue }
                 longest[tokens[end + 1]] = max(longest[tokens[end + 1]] ?? 0, length)
             }
+            if settings.allowedLength == 0 { longest[tokens[0]] = longest[tokens[0]] ?? 0 }
             var penalties: [Int: Float] = [:]
             for (token, length) in longest where !breakers.contains(token) {
                 penalties[token] =
@@ -168,11 +169,24 @@ final class LogitSamplersTests: XCTestCase {
                 tokens: tokens, settings: .init(multiplier: 1, allowedLength: 0), breakers: []))
     }
 
-    /// With an allowed length of zero, every token seen before is penalized.
+    /// With an allowed length of zero, every token seen before is penalized, the first one too.
     func testDRYWithZeroAllowedLengthPenalizesSingleTokens() {
         let penalties = DRYProcessor.penalties(
             tokens: [1, 2, 3], settings: .init(multiplier: 1, allowedLength: 0), breakers: [])
-        XCTAssertEqual(penalties, [2: 1, 3: 1])
+        XCTAssertEqual(penalties, [1: 1, 2: 1, 3: 1])
+    }
+
+    /// The penalty stays finite however the multiplier and base combine on a long repeat.
+    func testDRYPenaltyStaysFinite() {
+        let tokens = Array(repeating: [1, 2, 3, 4, 5], count: 200).flatMap { $0 }
+        for (base, multiplier) in [(Float(2), Float(1)), (1.75, 2), (1.75, 1e30), (100, 1)] {
+            let penalties = DRYProcessor.penalties(
+                tokens: tokens, settings: .init(multiplier: multiplier, base: base, window: -1),
+                breakers: [])
+            XCTAssertEqual(
+                penalties[1], Float.greatestFiniteMagnitude,
+                "base \(base), multiplier \(multiplier)")
+        }
     }
 
     func testSettingsDefaults() {
