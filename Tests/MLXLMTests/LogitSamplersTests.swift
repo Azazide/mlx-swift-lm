@@ -145,11 +145,15 @@ final class LogitSamplersTests: XCTestCase {
             processor.process(logits: MLX.zeros([1, 4])).asArray(Float.self), [0, 0, 0, 0])
     }
 
-    func testBreakerTokensAreTheTokensThatHoldABreaker() {
+    func testABreakerIsATokenWhoseTextHoldsOne() {
         let tokenizer = WordTokenizer(words: ["a", "b", "\n", "x\ny", ": ", "**"])
-        XCTAssertEqual(DRYProcessor.breakerTokens(["\n"], tokenizer: tokenizer), [2, 3])
-        XCTAssertEqual(DRYProcessor.breakerTokens([":", "*"], tokenizer: tokenizer), [4, 5])
-        XCTAssertEqual(DRYProcessor.breakerTokens(["zz", ""], tokenizer: tokenizer), [])
+        func breakers(_ strings: [String]) -> [Int] {
+            let lookup = DRYProcessor.BreakerLookup(breakers: strings, tokenizer: tokenizer)
+            return (0 ..< 6).filter(lookup.contains)
+        }
+        XCTAssertEqual(breakers(["\n"]), [2, 3])
+        XCTAssertEqual(breakers([":", "*"]), [4, 5])
+        XCTAssertEqual(breakers(["zz", ""]), [])
     }
 
     /// A negative multiplier would reward repeats and could reach `+inf`, so it turns DRY off; a
@@ -366,18 +370,24 @@ final class LogitSamplersTests: XCTestCase {
         settings.window = -1
         let dry = try generate(
             model, count: 60,
-            components: .init().appendingDRY(settings, breakerTokens: [], prompt: [1, 2, 3]))
+            components: .init().appendingDRY(
+                settings, tokenizer: WordTokenizer(words: (0 ..< 100).map { "w\($0)" }),
+                prompt: [1, 2, 3]))
         XCTAssertEqual(dry.count, 60)
         XCTAssertEqual(repeatedTrigrams(dry), 0, "\(dry)")
     }
 
-    /// Breaker tokens are kept per vocabulary, so two tokenizers never share them.
-    func testBreakerTokensAreKeptPerVocabulary() {
-        let small = WordTokenizer(words: ["a", "\n"])
-        let large = WordTokenizer(words: ["\n", "a", "b", "c"])
-        for _ in 0 ..< 2 {
-            XCTAssertEqual(BreakerCache.shared.breakerTokens(["\n"], tokenizer: small), [1])
-            XCTAssertEqual(BreakerCache.shared.breakerTokens(["\n"], tokenizer: large), [0])
+    /// Two vocabularies that differ only where a sample of their tokens wouldn't look each find
+    /// their own breaker.
+    func testEachTokenizerFindsItsOwnBreakers() {
+        var first = (0 ..< 64).map { "w\($0)" }
+        var second = first
+        first[1] = "\n"
+        second[3] = "\n"
+        for (words, breaker) in [(first, 1), (second, 3)] {
+            let lookup = DRYProcessor.BreakerLookup(
+                breakers: ["\n"], tokenizer: WordTokenizer(words: words))
+            XCTAssertEqual((0 ..< 64).filter(lookup.contains), [breaker])
         }
     }
 
@@ -399,7 +409,7 @@ final class LogitSamplersTests: XCTestCase {
     func testComponentsAddOnlyTheSamplersThatAreOn() throws {
         let off = try GenerationComponents()
             .appendingLogitBias([:])
-            .appendingDRY(.init(multiplier: 0), breakerTokens: [])
+            .appendingDRY(.init(multiplier: 0), tokenizer: WordTokenizer(words: []))
             .appendingXTC(probability: 0)
             .appendingTopNSigma(-1)
         XCTAssertNil(off.logitProcessor(parameters: GenerateParameters()))
