@@ -684,10 +684,10 @@ final class Qwen4MoETests: XCTestCase {
                 let label = "\(dtype) \(tokens) tokens scale \(scale)"
                 XCTAssertGreaterThan(abs(fused.y).max().item(Float.self), 0, label)
                 XCTAssertTrue(
-                    arrayEqual(fused.y.reshaped(-1), expected.reshaped(-1)).item(Bool.self), label)
+                    gatedDeltaClose(fused.y.reshaped(-1), expected.reshaped(-1)), label)
                 XCTAssertTrue(
                     arrayEqual(fused.convState, convInput[0..., tokens...]).item(Bool.self), label)
-                XCTAssertTrue(arrayEqual(fused.state, expectedState).item(Bool.self), label)
+                XCTAssertTrue(gatedDeltaClose(fused.state, expectedState), label)
                 if let split {
                     let (_, checkpointState) = gatedDeltaUpdate(
                         q: q[0..., ..<split], k: k[0..., ..<split], v: v[0..., ..<split],
@@ -699,13 +699,18 @@ final class Qwen4MoETests: XCTestCase {
                             checkpoint.0, convInput[0..., split ..< (split + kernelSize - 1)]
                         )
                         .item(Bool.self), label)
-                    XCTAssertTrue(
-                        arrayEqual(checkpoint.1, checkpointState).item(Bool.self), label)
+                    XCTAssertTrue(gatedDeltaClose(checkpoint.1, checkpointState), label)
                 } else {
                     XCTAssertNil(fused.checkpoint, label)
                 }
             }
         }
+    }
+
+    /// mlx-swift 0.33.1 changed the last bits of the fused gated delta step, so the fused Qwen4 step and the operations
+    /// it replaces agree to rounding, not bit for bit. The convolution state is still compared exactly.
+    private func gatedDeltaClose(_ a: MLXArray, _ b: MLXArray) -> Bool {
+        allClose(a.asType(.float32), b.asType(.float32), rtol: 2e-2, atol: 2e-2).item(Bool.self)
     }
 
     /// The MoE combine kernel against the softmax, unsort, weighted sum and shared gate it
