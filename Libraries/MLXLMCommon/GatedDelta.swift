@@ -23,8 +23,12 @@ private let computeGatedDeltaG: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXA
 
 // MARK: - Metal Kernel
 
-private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
+private func makeGatedDeltaKernel(hasMask: Bool, vectorGate: Bool) -> MLXFast.MLXFastKernel? {
     let maskSource = hasMask ? "mask[b_idx * T + t]" : "true"
+    // vectorGate: g is [B, T, Hv, Dk] (per key-dim decay) instead of [B, T, Hv].
+    let gBase = vectorGate ? "g + (b_idx * T * Hv + hv_idx) * Dk" : "g + b_idx * T * Hv"
+    let gAt = { (idx: String) in vectorGate ? "g_[\(idx)]" : "g_[hv_idx]" }
+    let gStep = vectorGate ? "Hv * Dk" : "Hv"
 
     let source = """
             auto n = thread_position_in_grid.z;
@@ -44,8 +48,8 @@ private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
             auto dk_idx = thread_position_in_threadgroup.x;
             auto dv_idx = thread_position_in_grid.y;
 
-            // g: [B, T, Hv]
-            auto g_ = g + b_idx * T * Hv;
+            // g: [B, T, Hv] or [B, T, Hv, Dk]
+            auto g_ = \(gBase);
             auto beta_ = beta + b_idx * T * Hv;
 
             // state_in, state_out: [B, Hv, Dv, Dk]
@@ -68,7 +72,7 @@ private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
                   float kv_compensation = 0.0f;
                   for (int i = 0; i < n_per_t; ++i) {
                     auto s_idx = n_per_t * dk_idx + i;
-                    state[i] = state[i] * g_[hv_idx];
+                    state[i] = state[i] * \(gAt("s_idx"));
                     auto product = state[i] * k_[s_idx];
                     auto corrected = product - kv_compensation;
                     auto next_sum = kv_mem + corrected;
@@ -98,7 +102,7 @@ private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
               k_ += Hk * Dk;
               v_ += Hv * Dv;
               y += Hv * Dv;
-              g_ += Hv;
+              g_ += \(gStep);
               beta_ += Hv;
             }
             for (int i = 0; i < n_per_t; ++i) {
@@ -112,7 +116,7 @@ private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
         inputNames.append("mask")
     }
 
-    let suffix = hasMask ? "_mask" : ""
+    let suffix = (hasMask ? "_mask" : "") + (vectorGate ? "_vec" : "")
 
     return MLXFast.metalKernel(
         name: "gated_delta_step\(suffix)",
@@ -127,10 +131,14 @@ private final class GatedDeltaKernelManager: Sendable {
 
     let kernel: MLXFast.MLXFastKernel?
     let kernelMasked: MLXFast.MLXFastKernel?
+    let kernelVector: MLXFast.MLXFastKernel?
+    let kernelVectorMasked: MLXFast.MLXFastKernel?
 
     private init() {
-        kernel = makeGatedDeltaKernel(hasMask: false)
-        kernelMasked = makeGatedDeltaKernel(hasMask: true)
+        kernel = makeGatedDeltaKernel(hasMask: false, vectorGate: false)
+        kernelMasked = makeGatedDeltaKernel(hasMask: true, vectorGate: false)
+        kernelVector = makeGatedDeltaKernel(hasMask: false, vectorGate: true)
+        kernelVectorMasked = makeGatedDeltaKernel(hasMask: true, vectorGate: true)
     }
 }
 
@@ -156,11 +164,18 @@ func gatedDeltaKernel(
 
     let selectedKernel: MLXFast.MLXFastKernel?
     var inputs: [MLXArray] = [q, k, v, g, beta, state, MLXArray(T)]
+    let vectorGate = g.ndim == 4
     if let mask {
-        selectedKernel = GatedDeltaKernelManager.shared.kernelMasked
+        selectedKernel =
+            vectorGate
+            ? GatedDeltaKernelManager.shared.kernelVectorMasked
+            : GatedDeltaKernelManager.shared.kernelMasked
         inputs.append(mask)
     } else {
-        selectedKernel = GatedDeltaKernelManager.shared.kernel
+        selectedKernel =
+            vectorGate
+            ? GatedDeltaKernelManager.shared.kernelVector
+            : GatedDeltaKernelManager.shared.kernel
     }
 
     guard let kernel = selectedKernel else {
@@ -340,8 +355,8 @@ func gatedDeltaOps(
 /// Whether mlx core runs a fused kernel for these inputs, as `use_fallback`
 /// in mlx core. Otherwise it runs a per-step fallback, which is slower than
 /// `gatedDeltaKernel`.
-private func hasFastGatedDelta(q: MLXArray, v: MLXArray, mask: MLXArray?) -> Bool {
-    mask == nil
+private func hasFastGatedDelta(q: MLXArray, g: MLXArray, v: MLXArray, mask: MLXArray?) -> Bool {
+    mask == nil && g.ndim != 4
         && hasFastGatedDelta(
             keyHeads: q.dim(2), keyDim: q.dim(3), valueHeads: v.dim(2), valueDim: v.dim(3))
 }
@@ -414,7 +429,7 @@ public func gatedDeltaUpdate(
     //
     // The MLXFast kernel has a gradient and is faster than both, so the
     // layouts it supports take it in training and in inference.
-    if hasFastGatedDelta(q: q, v: v, mask: mask) {
+    if hasFastGatedDelta(q: q, g: g, v: v, mask: mask) {
         return fastGatedDelta(q: q, k: k, v: v, g: g, beta: beta, state: state)
     }
     if useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
