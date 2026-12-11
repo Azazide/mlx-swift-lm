@@ -1727,15 +1727,17 @@ public class ChunkedKVCache: KVCacheSimple {
         _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
 
         let cache = ChunkedKVCache(chunkSize: chunkSize)
+        cache.metaState = metaState
         if !state.isEmpty {
             cache.state = state
         }
-        cache.metaState = metaState
         return cache
     }
 
     private var chunkSize: Int?
-    private var startPosition: Int = 0
+
+    /// Absolute position of the first cached token.
+    public private(set) var startPosition: Int = 0
 
     public init(chunkSize: Int? = nil) {
         self.chunkSize = chunkSize
@@ -1743,14 +1745,13 @@ public class ChunkedKVCache: KVCacheSimple {
     }
 
     public func maybeTrimFront() {
-        guard let keys = self.keys,
-            let chunkSize = chunkSize,
-            keys.dim(2) >= chunkSize
-        else { return }
-
-        startPosition += keys.dim(2) - chunkSize
-        self.keys = keys[.ellipsis, (-chunkSize)..., 0...]
-        self.values = values?[.ellipsis, (-chunkSize)..., 0...]
+        guard let keys = self.keys, let chunkSize = chunkSize else { return }
+        let valid = offset - startPosition
+        guard valid > chunkSize else { return }
+        let trim = valid - chunkSize
+        startPosition += trim
+        self.keys = keys[.ellipsis, trim ..< valid, 0...]
+        self.values = values?[.ellipsis, trim ..< valid, 0...]
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1789,6 +1790,25 @@ public class ChunkedKVCache: KVCacheSimple {
         return (self.keys![.ellipsis, ..<end, 0...], self.values![.ellipsis, ..<end, 0...])
     }
 
+    public override var state: [MLXArray] {
+        get {
+            guard let keys = self.keys, let values = self.values else { return [] }
+            let valid = offset - startPosition
+            if valid == keys.dim(2) {
+                return [keys, values]
+            }
+            return [keys[.ellipsis, ..<valid, 0...], values[.ellipsis, ..<valid, 0...]]
+        }
+        set {
+            guard newValue.count == 2 else {
+                fatalError("ChunkedKVCache state must have exactly 2 arrays (keys, values)")
+            }
+            self.keys = newValue[0]
+            self.values = newValue[1]
+            self.offset = newValue[0].dim(2) + startPosition
+        }
+    }
+
     public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
         guard let keys, let values else { return nil }
         let count = Swift.min(offset - startPosition, keys.dim(2))
@@ -1808,11 +1828,11 @@ public class ChunkedKVCache: KVCacheSimple {
     public override func copy() -> any KVCache {
         let new = ChunkedKVCache(chunkSize: chunkSize)
         new.step = self.step
+        new.metaState = self.metaState
         let s = self.state
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
         }
-        new.metaState = self.metaState
         return new
     }
 
@@ -2072,6 +2092,11 @@ public class MambaCache: ArraysCache {
         super.init(size: 2, leftPadding: leftPadding)
     }
 
+    /// A recurrent cache of `size` slots, every one rewound with the checkpoint.
+    package init(size: Int) {
+        super.init(size: size)
+    }
+
     /// Save the recurrent state at the last unconditionally committed token
     /// inside a speculative verification pass.
     package func saveSpeculativeCheckpoint(
@@ -2079,8 +2104,14 @@ public class MambaCache: ArraysCache {
         recurrentState: MLXArray,
         advancedBy tokenCount: Int
     ) {
+        saveSpeculativeCheckpoint(states: [convState, recurrentState], advancedBy: tokenCount)
+    }
+
+    /// Save every slot at the last unconditionally committed token inside a
+    /// speculative verification pass.
+    package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
         speculativeCheckpoint = SpeculativeCheckpoint(
-            state: [convState, recurrentState],
+            state: states,
             offset: offset,
             leftPadding: leftPadding.map { $0 - tokenCount },
             lengths: lengths.map { $0 - tokenCount })
@@ -3092,7 +3123,8 @@ package func rewindSpeculativePromptCache(
     guard numTokens > 0,
         cache.allSatisfy({ entry in
             if entry.isTrimmable {
-                return entry.offset >= numTokens
+                // A cache list holds its offsets in its children.
+                return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
             // A recurrent checkpoint records one atomic verify step. Models

@@ -32,7 +32,8 @@ class LlamaAttention: Module {
         self._wq.wrappedValue = Linear(dim, heads * headDim, bias: args.attentionBias)
         self._wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
         self._wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
-        self._wo.wrappedValue = Linear(heads * headDim, dim, bias: args.attentionBias)
+        self._wo.wrappedValue = Linear(
+            heads * headDim, dim, bias: args.attentionOutBias ?? args.attentionBias)
 
         self.rope = initializeRope(
             dims: headDim, base: args.ropeTheta,
@@ -226,6 +227,8 @@ public struct LlamaConfiguration: Codable, Sendable {
     var ropeScaling: [String: StringOrNumber]?
     var tieWordEmbeddings: Bool = true
     var attentionBias: Bool = false
+    /// Seed-OSS sets the output projection's bias apart from the others'; `nil` follows `attentionBias`.
+    var attentionOutBias: Bool?
     var mlpBias: Bool = false
 
     /// The checkpoint's `model_type`. Load-bearing because this configuration
@@ -239,7 +242,8 @@ public struct LlamaConfiguration: Codable, Sendable {
         headDimensions: Int? = nil, rmsNormEps: Float, vocabularySize: Int, kvHeads: Int,
         maxPositionEmbeddings: Int? = nil, ropeTheta: Float = 10_000, ropeTraditional: Bool = false,
         ropeScaling: [String: StringOrNumber]? = nil, tieWordEmbeddings: Bool = true,
-        attentionBias: Bool = false, mlpBias: Bool = false, modelType: String? = nil
+        attentionBias: Bool = false, attentionOutBias: Bool? = nil, mlpBias: Bool = false,
+        modelType: String? = nil
     ) {
         self.hiddenSize = hiddenSize
         self.hiddenLayers = hiddenLayers
@@ -255,6 +259,7 @@ public struct LlamaConfiguration: Codable, Sendable {
         self.ropeScaling = ropeScaling
         self.tieWordEmbeddings = tieWordEmbeddings
         self.attentionBias = attentionBias
+        self.attentionOutBias = attentionOutBias
         self.mlpBias = mlpBias
         self.modelType = modelType
     }
@@ -278,6 +283,7 @@ public struct LlamaConfiguration: Codable, Sendable {
         case ropeScaling = "rope_scaling"
         case tieWordEmbeddings = "tie_word_embeddings"
         case attentionBias = "attention_bias"
+        case attentionOutBias = "attention_out_bias"
         case mlpBias = "mlp_bias"
         case modelType = "model_type"
     }
@@ -312,10 +318,16 @@ public struct LlamaConfiguration: Codable, Sendable {
         if let attentionBias = try container.decodeIfPresent(Bool.self, forKey: .attentionBias) {
             self.attentionBias = attentionBias
         }
+        attentionOutBias = try container.decodeIfPresent(Bool.self, forKey: .attentionOutBias)
         if let mlpBias = try container.decodeIfPresent(Bool.self, forKey: .mlpBias) {
             self.mlpBias = mlpBias
         }
         modelType = try container.decodeIfPresent(String.self, forKey: .modelType)
+
+        // `{"rope_type": "default"}` (Seed-OSS) is plain RoPE, with no factor.
+        if let type = ropeScaling?["type"] ?? ropeScaling?["rope_type"], case .string("default") = type {
+            ropeScaling = nil
+        }
 
         if let ropeScaling {
             if ropeScaling["factor"] == nil {

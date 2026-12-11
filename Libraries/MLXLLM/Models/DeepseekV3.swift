@@ -436,17 +436,24 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         return lmHead(out)
     }
 
-    private func isMultiTokenPredictionLayer(_ key: String) -> Bool {
-        let components = key.split(separator: ".", maxSplits: 3)
-        guard components.count >= 3,
-            components[0] == "model", components[1] == "layers",
-            let layerIndex = Int(components[2])
+    private static func isMultiTokenPredictionLayer(
+        _ key: String, args: DeepseekV3Configuration, prefix: String
+    ) -> Bool {
+        guard key.hasPrefix(prefix + "layers.") else { return false }
+        let rest = key.dropFirst(prefix.count + "layers.".count)
+        guard let layerIndex = rest.split(separator: ".", maxSplits: 1).first.flatMap({ Int($0) })
         else { return false }
-
         return layerIndex >= args.numHiddenLayers
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        Self.sanitize(weights: weights, args: args, prefix: "model.")
+    }
+
+    /// Dequantizes FP8 weights and stacks the experts; `prefix` is where the layers' parent starts.
+    static func sanitize(
+        weights: [String: MLXArray], args: DeepseekV3Configuration, prefix modelPrefix: String
+    ) -> [String: MLXArray] {
         var newWeights = weights
 
         func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
@@ -474,7 +481,7 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         }
 
         for l in 0 ..< args.numHiddenLayers {
-            let prefix = "model.layers.\(l)"
+            let prefix = "\(modelPrefix)layers.\(l)"
             for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
                 for key in ["weight", "scales", "biases"] {
                     let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
@@ -489,7 +496,8 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         }
 
         return newWeights.filter { key, _ in
-            !isMultiTokenPredictionLayer(key) && !key.contains("rotary_emb.inv_freq")
+            !isMultiTokenPredictionLayer(key, args: args, prefix: modelPrefix)
+                && !key.contains("rotary_emb.inv_freq")
         }
     }
 
