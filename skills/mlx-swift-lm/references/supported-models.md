@@ -185,6 +185,18 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `qwen4_moe` | Qwen4 MoE (Qwen4-35B-A3B): text, images, and video with the Qwen3.5 vision tower, which loads on the first image; reasoning and XML tool calls; MTP drafting with `Qwen4MoEMTPDraftModel` (`Qwen4ExpMTPDraftModel` for text targets) |
 | `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image; greedy or sampled speculative decoding with the DSpark draft in `mtp.safetensors`) |
+| `granite_docling` | IBM Granite Docling V2 (page images to DocLang) |
+
+## Decision Models
+
+Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](decisions.md).
+
+| model_type | Description |
+|------------|-------------|
+| `lfm2_vl`, `lfm2-vl` with `auto_map.AutoModel` ending in `D1Model` | LiquidAI d1-3B: decisions about text, JSON, and images. `VLMModelFactory` loads it as a plain LFM2-VL chat model. |
+
+LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
+d1-3B to use on an iPhone.
 
 ## Loading Any Model
 

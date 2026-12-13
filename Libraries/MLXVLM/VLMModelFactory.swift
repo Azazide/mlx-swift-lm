@@ -115,6 +115,7 @@ public enum VLMTypeRegistry {
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
         "qwen4_moe": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
+        "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
     ])
 }
 
@@ -165,6 +166,8 @@ public enum VLMProcessorTypeRegistry {
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
     ])
 }
 
@@ -331,6 +334,16 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         reasoningConfig: OnyxReasoningProtocol.glimmer
     )
 
+    static public let graniteDoclingV2_500M = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-500m-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
+    static public let graniteDoclingV2_2B_8bit = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-2b-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
     static public func all() -> [ModelConfiguration] {
         [
             paligemma3bMix448_8bit,
@@ -356,6 +369,8 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_8bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
+            graniteDoclingV2_500M,
+            graniteDoclingV2_2B_8bit,
         ]
     }
 
@@ -597,6 +612,12 @@ func resolveProcessorConfiguration(
     if processorType == "Lfm2VlProcessor",
         let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
     {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
+    // Granite Docling declares its fine connector path in config.json.
+    if processorType == "GraniteDoclingProcessor" {
+        let data = try GraniteDoclingProcessorConfiguration.resolvedConfiguration(
+            configuration.data, modelConfiguration: context.configurationData)
         return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)

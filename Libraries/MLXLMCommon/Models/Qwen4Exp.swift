@@ -442,7 +442,7 @@ private final class Qwen4ExpFusedProjection {
 /// and the Python model never quantizes these layers' caches. The pooled blocks are not
 /// saved: they are rebuilt from the raw keys. After an image, the cache also keeps the
 /// (t, h, w) position of every token, which the blocks rotate to and text continues from.
-private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
+private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache {
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
 
     private static let registration: Void = {
@@ -480,9 +480,25 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     private var pooledRatio = 1
     private let step = 256
 
-    override init() {
+    /// Raw keys per pooled block, for the memory estimate only. A restored cache does not know
+    /// it and counts a pooled row per token.
+    private let compressRatio: Int
+
+    init(compressRatio: Int = 1) {
         Self.register()
+        self.compressRatio = compressRatio
         super.init()
+    }
+
+    /// A raw key row for each token and a pooled row for each block, plus a position row for
+    /// each token once an image is seen. The key buffers grow in steps of `step` rows on their
+    /// own, so each can hold up to `step - 1` rows more.
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) {
+        guard let keys, keys.dim(1) > 0 else { return (0, 0) }
+        let row = keys.nbytes / keys.dim(1)
+        let ratio = Swift.max(compressRatio, 1)
+        let positionRow = positions.map { $0.dim(1) > 0 ? $0.nbytes / $0.dim(1) : 0 } ?? 0
+        return (row + (row + ratio - 1) / ratio + positionRow, 2 * (step - 1) * row)
     }
 
     /// Whether the cache keeps token positions: an image has been seen.
@@ -596,7 +612,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     override func copy() -> any KVCache {
-        let new = Qwen4ExpIndexerKeyCache()
+        let new = Qwen4ExpIndexerKeyCache(compressRatio: compressRatio)
         let s = state
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
@@ -2149,7 +2165,9 @@ package final class Qwen4ExpModelInner: Module {
             if layer.isLinear {
                 return MambaCache(size: layer.ple == nil ? 2 : 4)
             }
-            return CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
+            return CacheList(
+                KVCacheSimple(),
+                Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
         }
     }
 }
@@ -2563,7 +2581,11 @@ package final class Qwen4ExpMTPPredictor: Module {
     }
 
     package func newCache() -> [KVCache] {
-        layers.map { _ in CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache()) }
+        layers.map { _ in
+            CacheList(
+                KVCacheSimple(),
+                Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
+        }
     }
 
     /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *
