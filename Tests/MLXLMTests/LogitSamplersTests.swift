@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 @_spi(Testing) import MLXLLM
+import MLXNN
 import XCTest
 
 @testable import MLXLMCommon
@@ -113,6 +114,44 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(copy.history.tokens, [1, 2, 3, 1, 2, 5])
     }
 
+    /// A plain copy of the value gets its own history too.
+    func testAnAssignedDRYKeepsItsOwnHistory() throws {
+        var original = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        original.prompt(MLXArray([1, 2, 3, 1, 2].map(Int32.init)))
+        var assigned = original
+        assigned.didSample(token: MLXArray([Int32(3)]))
+        _ = assigned.process(logits: MLX.zeros([1, 6]))
+        XCTAssertEqual(original.history.tokens, [1, 2, 3, 1, 2])
+        XCTAssertEqual(assigned.history.tokens, [1, 2, 3, 1, 2, 3])
+    }
+
+    /// A step that sampled nothing adds no token; reading it used to trap in `process`.
+    func testAnEmptySampledTokenAddsNothingToTheHistory() throws {
+        var dry = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        dry.prompt(MLXArray([1, 2].map(Int32.init)))
+        dry.didSample(token: MLXArray([Int32]()))
+        dry.didSample(token: MLXArray([Int32(3)]))
+        _ = dry.process(logits: MLX.zeros([1, 6]))
+        XCTAssertEqual(dry.history.tokens, [1, 2, 3])
+    }
+
+    /// Speculative decoding processes only copies; each copy reads the original's tokens once,
+    /// so the tokens still to read stay bounded however long the generation runs.
+    func testCopiesReadTheOriginalsSampledTokens() throws {
+        var original = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        original.prompt(MLXArray([Int32(1)]))
+        for i in 0 ..< 50 {
+            original.didSample(token: MLXArray([Int32(i % 7)]))
+            var copy = original.copy()
+            _ = copy.process(logits: MLX.zeros([1, 8]))
+            XCTAssertTrue(original.history.unread.isEmpty)
+        }
+        XCTAssertEqual(original.history.tokens, [1] + (0 ..< 50).map { $0 % 7 })
+    }
+
     /// With the full prompt given up front, a partial prompt from a cached generation is ignored.
     func testDRYKeepsTheWholePromptWhenTheLoopHandsOnlyItsTail() throws {
         var processor = try XCTUnwrap(
@@ -147,14 +186,64 @@ final class LogitSamplersTests: XCTestCase {
     }
 
     func testABreakerIsATokenWhoseTextHoldsOne() {
-        let tokenizer = WordTokenizer(words: ["a", "b", "\n", "x\ny", ": ", "**"])
+        let tokenizer = WordTokenizer(words: ["a", "b", "\n", "x\ny", ": ", "**", "\r\n"])
         func breakers(_ strings: [String]) -> [Int] {
             let lookup = DRYProcessor.BreakerLookup(breakers: strings, tokenizer: tokenizer)
-            return (0 ..< 6).filter(lookup.contains)
+            return (0 ..< 7).filter(lookup.contains)
         }
-        XCTAssertEqual(breakers(["\n"]), [2, 3])
+        // "\r\n" is one Character, but it holds the newline.
+        XCTAssertEqual(breakers(["\n"]), [2, 3, 6])
         XCTAssertEqual(breakers([":", "*"]), [4, 5])
         XCTAssertEqual(breakers(["zz", ""]), [])
+    }
+
+    /// No token holds "ab" when it is two tokens, so its last token ends a repeat.
+    func testABreakerOfSeveralTokensEndsARepeat() throws {
+        let tokenizer = CharacterTokenizer(characters: Array("_abcdeX"))
+        var processor = try XCTUnwrap(
+            DRYProcessor(
+                .init(multiplier: 0.8, breakers: ["ab"]), tokenizer: tokenizer, contextSize: 100))
+        // e a b c d X e a b c d: X followed "e a b c d" before.
+        processor.prompt(MLXArray([5, 1, 2, 3, 4, 6, 5, 1, 2, 3, 4].map(Int32.init)))
+        let logits = processor.process(logits: MLX.zeros([1, 8])).asArray(Float.self)
+        // The repeat that X would continue starts after "b": "c d", two tokens.
+        XCTAssertEqual(logits[6], -0.8, accuracy: 1e-5)
+    }
+
+    func testDRYWithANegativeContextSizeKeepsNoHistory() throws {
+        let processor = try XCTUnwrap(
+            DRYProcessor(
+                .init(multiplier: 0.5), contextSize: -1, breakerTokens: [], prompt: [1, 2, 1]))
+        XCTAssertEqual(
+            processor.process(logits: MLX.zeros([1, 4])).asArray(Float.self), [0, 0, 0, 0])
+    }
+
+    /// Every token that ends generation is protected, not only the tokenizer's own.
+    func testXTCSpecialTokensIncludeEveryStopToken() {
+        let tokenizer = WordTokenizer(words: ["a", "\n", "<eot>", "<end>"], eosToken: "<end>")
+        let configuration = ModelConfiguration(
+            id: "xtc", extraEOSTokens: ["<eot>"], eosTokenIds: [0])
+        XCTAssertEqual(
+            Set(XTCProcessor.specialTokens(of: tokenizer, configuration: configuration)),
+            [0, 1, 2, 3])
+    }
+
+    func testXTCKeepsTheShapeOfLogitsWithSeveralLeadingAxes() throws {
+        let row = log(MLXArray([0.5, 0.3, 0.15, 0.05] as [Float])).reshaped(1, 1, 4)
+        let filtered = try XTCProcessor(probability: 1, threshold: 0.1, seed: 7)
+            .process(logits: row * MLXArray.ones([2, 3, 4]))
+        XCTAssertEqual(filtered.shape, [2, 3, 4])
+        XCTAssertEqual(filtered[1, 2].asArray(Float.self)[0], -.infinity)
+    }
+
+    func testXTCIgnoresSpecialTokensPastTheLogits() throws {
+        let logits = MLXArray([Float(3), 2, 0, -1]).reshaped(1, 4)
+        let plain = try XTCProcessor(probability: 1, threshold: 0.1, seed: 7)
+        let withFarToken = try XTCProcessor(
+            probability: 1, threshold: 0.1, specialTokens: [1_000], seed: 7)
+        XCTAssertEqual(
+            withFarToken.process(logits: logits).asArray(Float.self),
+            plain.process(logits: logits).asArray(Float.self))
     }
 
     /// A negative multiplier would reward repeats and could reach `+inf`, so it turns DRY off; a
@@ -337,6 +426,50 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertFalse(try run(seed: 42, probability: 0).contains(true))
     }
 
+    /// Without a seed, each generation from the same components draws its own chances.
+    func testXTCWithoutASeedDrawsNewChancesForEachGeneration() throws {
+        let components = try GenerationComponents().appendingXTC(probability: 0.5)
+        let logits = log(MLXArray([0.5, 0.3, 0.15, 0.05] as [Float])).reshaped(1, 4)
+        func run() throws -> [Bool] {
+            var processor = try XCTUnwrap(
+                components.logitProcessor(parameters: GenerateParameters()))
+            var removed: [Bool] = []
+            for _ in 0 ..< 64 {
+                removed.append(
+                    processor.process(logits: logits).asArray(Float.self)[0] == -.infinity)
+                processor.didSample(token: MLXArray([Int32(0)]))
+            }
+            return removed
+        }
+        XCTAssertNotEqual(try run(), try run())
+    }
+
+    /// A ban and an ignored `+inf` or NaN on one token must not add up to NaN and drop the entry.
+    func testStringBiasesIgnoreInvalidValuesBeforeAddingThem() throws {
+        func biased(_ bias: [String: Float]) throws -> [Float] {
+            let components = GenerationComponents().appendingLogitBias(
+                bias, tokenizer: MergingTokenizer())
+            var processor = try XCTUnwrap(
+                components.logitProcessor(parameters: GenerateParameters()))
+            processor.prompt(MLXArray([Int32(1)]))
+            return processor.process(logits: MLX.zeros([1, 2])).asArray(Float.self)
+        }
+        XCTAssertEqual(try biased(["a": -.infinity, "b": .infinity]), [-.infinity, 0])
+        XCTAssertEqual(try biased(["a": 1, "b": .nan]), [1, 0])
+    }
+
+    /// Top-n-sigma measures the tokens the model can emit, so a suppressed token can't leave
+    /// every other token below the cutoff.
+    func testTopNSigmaIgnoresSuppressedTokens() throws {
+        let model = SuppressingModel(suppressedTokenIds: [0])
+        let components = GenerationComponents().appendingTopNSigma(1)
+        var processor = try XCTUnwrap(
+            components.logitProcessor(parameters: GenerateParameters(), model: model))
+        processor.prompt(MLXArray([Int32(1)]))
+        let logits = processor.process(logits: MLXArray([10, 0, 0] as [Float]).reshaped(1, 3))
+        XCTAssertEqual(logits.asArray(Float.self), [-.infinity, 0, 0])
+    }
+
     // MARK: - Through TokenIterator
 
     private func tinyModel() -> Gemma3TextModel {
@@ -391,6 +524,31 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(repeatedTrigrams(dry), 0, "\(dry)")
     }
 
+    /// Under speculative decoding, DRY sees the same tokens as in plain decoding, so a draft
+    /// model that proposes other tokens leaves the greedy output unchanged.
+    func testDRYUnderSpeculativeDecodingMatchesPlainDecoding() throws {
+        let model = tinyModel()
+        let draft = withRandomState(MLXRandom.RandomState(seed: 12)) {
+            let model = Gemma3TextModel(.tinyConfiguration(vocabularySize: 100))
+            eval(model)
+            return model
+        }
+        let components = GenerationComponents().appendingDRY(
+            .init(multiplier: 3), tokenizer: WordTokenizer(words: (0 ..< 100).map { "w\($0)" }),
+            prompt: [1, 2, 3])
+        let plain = try generate(model, count: 60, components: components)
+        XCTAssertNotEqual(plain, try generate(model, count: 60), "DRY should change the output")
+        for numDraftTokens in [1, 3, 4] {
+            var iterator = try SpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), mainModel: model,
+                draftModel: draft, parameters: GenerateParameters(maxTokens: 60, temperature: 0),
+                numDraftTokens: numDraftTokens, components: components)
+            var tokens: [Int] = []
+            while let token = iterator.next() { tokens.append(token) }
+            XCTAssertEqual(tokens, plain, "numDraftTokens \(numDraftTokens)")
+        }
+    }
+
     /// Two vocabularies that differ only where a sample of their tokens wouldn't look each find
     /// their own breaker.
     func testEachTokenizerFindsItsOwnBreakers() {
@@ -433,8 +591,9 @@ final class LogitSamplersTests: XCTestCase {
             .appendingTopNSigma(1)
         var processor = try XCTUnwrap(on.logitProcessor(parameters: GenerateParameters()))
         processor.prompt(MLXArray([Int32(1)]))
-        let logits = MLXArray([5, 0, 1, 2, 10] as [Float]).reshaped(1, 5)
-        // The ban runs first, so token 0 doesn't count toward the deviation.
+        // The ban runs first, so token 0 doesn't count toward the deviation. With top-n-sigma
+        // first, the cutoff would remove token 4 too.
+        let logits = MLXArray([20, 0, 1, 2, 10] as [Float]).reshaped(1, 5)
         XCTAssertEqual(
             processor.process(logits: logits).asArray(Float.self),
             [-.infinity, -.infinity, -.infinity, -.infinity, 10])
@@ -467,6 +626,36 @@ private struct WordTokenizer: Tokenizer {
     ) throws -> [Int] { [] }
 }
 
+/// A tokenizer with one token per character.
+private struct CharacterTokenizer: Tokenizer {
+    let characters: [Character]
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.compactMap { characters.firstIndex(of: $0) }
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        String(tokenIds.compactMap { characters.indices.contains($0) ? characters[$0] : nil })
+    }
+
+    func convertTokenToId(_ token: String) -> Int? {
+        token.first.flatMap { characters.firstIndex(of: $0) }
+    }
+
+    func convertIdToToken(_ id: Int) -> String? {
+        characters.indices.contains(id) ? String(characters[id]) : nil
+    }
+
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
 /// A small seeded generator for random test sequences.
 private struct SplitMix64 {
     var state: UInt64
@@ -479,5 +668,46 @@ private struct SplitMix64 {
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
         z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
+    }
+}
+
+/// Encodes every text as token 0, so biases of different strings meet on one token.
+private struct MergingTokenizer: Tokenizer {
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [0] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { 0 }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+/// A model that only declares suppressed tokens.
+private final class SuppressingModel: Module, LanguageModel, KVCacheDimensionProvider,
+    SuppressedTokensProviding
+{
+    var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
+    var suppressedTokenIds: Set<Int>
+
+    init(suppressedTokenIds: Set<Int>) {
+        self.suppressedTokenIds = suppressedTokenIds
+        super.init()
+    }
+
+    func prepare(
+        _ input: LMInput, cache _: [KVCache], state _: LMOutput.State?,
+        prefill _: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        MLXArray.zeros([1, inputs.dim(-1), 3])
     }
 }

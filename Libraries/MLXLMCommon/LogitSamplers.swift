@@ -93,7 +93,8 @@ public enum LogitSamplerError: Error, Equatable {
 ///
 /// The chance is drawn on the CPU from a seeded generator, so a step that doesn't apply XTC
 /// skips its work on the GPU. The processor runs before the sampler: without top-p and min-p it
-/// sees the same probabilities as the mlx-lm sampler chain.
+/// sees the same probabilities as the mlx-lm sampler chain. Unlike mlx-lm, which skips XTC at
+/// temperature 0, it also runs before greedy sampling.
 public struct XTCProcessor: LogitProcessor, Sendable {
     let probability: Float
     let threshold: Float
@@ -106,7 +107,7 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
     ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
     ///   - specialTokens: Tokens that are never removed, usually from
-    ///     ``specialTokens(of:)``.
+    ///     ``specialTokens(of:)-(ModelContext)``.
     ///   - seed: A seed for repeatable results.
     public init(
         probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
@@ -128,9 +129,33 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     }
 
     /// Returns the newline and end-of-text tokens, which XTC shouldn't remove.
+    ///
+    /// Only the tokenizer's own end-of-text token is known here. Models that stop on several
+    /// tokens, such as an end-of-turn token, need the ``ModelContext`` overload.
     public static func specialTokens(of tokenizer: any Tokenizer) -> [Int] {
         tokenizer.encode(text: "\n", addSpecialTokens: false)
             + [tokenizer.eosTokenId].compactMap { $0 }
+    }
+
+    /// Returns the newline token and every token that ends generation for the model, which
+    /// XTC shouldn't remove. This matches `apply_xtc`, which keeps all of the tokenizer's
+    /// `eos_token_ids`.
+    public static func specialTokens(of context: ModelContext) -> [Int] {
+        specialTokens(of: context.tokenizer, configuration: context.configuration)
+    }
+
+    /// Returns the newline token and the tokens that end generation under `configuration`:
+    /// the tokenizer's end-of-text token, `eosTokenIds` and `extraEOSTokens`.
+    public static func specialTokens(
+        of tokenizer: any Tokenizer, configuration: ModelConfiguration
+    ) -> [Int] {
+        var stopTokens = configuration.eosTokenIds
+        for token in configuration.extraEOSTokens {
+            if let id = tokenizer.convertTokenToId(token) {
+                stopTokens.insert(id)
+            }
+        }
+        return specialTokens(of: tokenizer) + stopTokens.sorted()
     }
 
     public mutating func prompt(_ prompt: MLXArray) {}
@@ -141,12 +166,14 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        let rows = logits.ndim > 1 ? logits.dim(0) : 1
+        let rows = logits.size / Swift.max(logits.dim(-1), 1)
         let applies = random.draws(rows).map { $0 < probability }
         guard applies.contains(true) else { return logits }
         let removed = xtcMask([logits, MLXArray(threshold)])[0]
-        if !specialTokens.isEmpty {
-            removed[.ellipsis, MLXArray(specialTokens)] = MLXArray(false)
+        // Image placeholders and padded vocabularies can put ids past the logits.
+        let protected = specialTokens.filter { Int($0) < logits.dim(-1) }
+        if !protected.isEmpty {
+            removed[.ellipsis, MLXArray(protected)] = MLXArray(false)
         }
         let rowApplies = MLXArray(applies).reshaped(Array(logits.shape.dropLast()) + [1])
         return which(removed .&& rowApplies, -Float.infinity, logits)
@@ -247,6 +274,17 @@ public struct DRYProcessor: LogitProcessor {
             self.tokens = tokens
             self.unread = unread
         }
+
+        /// Reads back the sampled tokens and keeps the last `window` tokens.
+        func read(window: Int) {
+            for token in unread where token.size > 0 {
+                tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
+            }
+            unread = []
+            if tokens.count > window {
+                tokens.removeFirst(tokens.count - window)
+            }
+        }
     }
 
     /// Whether a token ends a repeat, decided from its text the first time the token is seen.
@@ -259,6 +297,15 @@ public struct DRYProcessor: LogitProcessor {
             self.breakers = breakers.filter { !$0.isEmpty }
             self.tokenizer = tokenizer
             known = [:]
+            // No single token holds a breaker spread over several tokens, so its last token
+            // stands for it, as in text-generation-webui. The leading "a" encodes that token
+            // as it appears after other text.
+            for breaker in self.breakers
+            where tokenizer.encode(text: breaker, addSpecialTokens: false).count > 1 {
+                if let last = tokenizer.encode(text: "a" + breaker, addSpecialTokens: false).last {
+                    known[last] = true
+                }
+            }
         }
 
         init(tokens: Set<Int>) {
@@ -271,7 +318,15 @@ public struct DRYProcessor: LogitProcessor {
             if let isBreaker = known[token] { return isBreaker }
             guard let tokenizer, !breakers.isEmpty else { return false }
             let text = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
-            let isBreaker = breakers.contains(where: text.contains)
+            // Compared by scalar: "\r\n" is one Character, so a Character search misses "\n".
+            let scalars = Array(text.unicodeScalars)
+            let isBreaker = breakers.contains { breaker in
+                let pattern = Array(breaker.unicodeScalars)
+                guard !pattern.isEmpty, pattern.count <= scalars.count else { return false }
+                return (0 ... scalars.count - pattern.count).contains {
+                    scalars[$0 ..< $0 + pattern.count].elementsEqual(pattern)
+                }
+            }
             known[token] = isBreaker
             return isBreaker
         }
@@ -309,19 +364,30 @@ public struct DRYProcessor: LogitProcessor {
 
     init(checked settings: Settings, contextSize: Int, breakers: BreakerLookup, prompt: [Int]?) {
         self.settings = settings
-        window = settings.window < 0 ? contextSize : min(settings.window, contextSize)
+        window = max(0, settings.window < 0 ? contextSize : min(settings.window, contextSize))
         self.breakers = breakers
         knowsPrompt = prompt != nil
         if let prompt { history.tokens = Array(prompt.suffix(window)) }
     }
 
     public func copy() -> Self {
+        // Speculative decoding only processes copies, so read the tokens here; otherwise
+        // every copy would read every token sampled so far again.
+        history.read(window: window)
         var copy = self
-        copy.history = History(tokens: history.tokens, unread: history.unread)
+        copy.history = History(tokens: history.tokens)
         return copy
     }
 
+    /// Gives this value its own history before it changes, so a plain copy doesn't share it.
+    private mutating func ownHistory() {
+        if !isKnownUniquelyReferenced(&history) {
+            history = History(tokens: history.tokens, unread: history.unread)
+        }
+    }
+
     public mutating func prompt(_ prompt: MLXArray) {
+        ownHistory()
         history.unread = []
         guard !knowsPrompt else { return }
         history.tokens = Array(
@@ -329,17 +395,12 @@ public struct DRYProcessor: LogitProcessor {
     }
 
     public mutating func didSample(token: MLXArray) {
+        ownHistory()
         history.unread.append(token)
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        for token in history.unread {
-            history.tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
-        }
-        history.unread = []
-        if history.tokens.count > window {
-            history.tokens.removeFirst(history.tokens.count - window)
-        }
+        history.read(window: window)
         // Image placeholders can have ids past the vocabulary.
         let vocabularySize = logits.dim(-1)
         let penalties = Self.penalties(
@@ -452,10 +513,10 @@ extension XTCProcessor: SequentialLogitProcessor {}
 ///
 /// ```swift
 /// let tokenizer = await container.tokenizer
+/// let specialTokens = await container.perform { XTCProcessor.specialTokens(of: $0) }
 /// let components = try GenerationComponents()
 ///     .appendingDRY(.init(multiplier: 0.8), tokenizer: tokenizer)
-///     .appendingXTC(
-///         probability: 0.5, specialTokens: XTCProcessor.specialTokens(of: tokenizer))
+///     .appendingXTC(probability: 0.5, specialTokens: specialTokens)
 ///     .appendingLogitBias(["\n\n": -2], tokenizer: tokenizer)
 /// let session = ChatSession(container, components: components)
 /// ```
@@ -479,7 +540,8 @@ extension GenerationComponents {
     ///   - tokenizer: The model's tokenizer.
     public func appendingLogitBias(_ bias: [String: Float], tokenizer: any Tokenizer) -> Self {
         var ids: [Int: Float] = [:]
-        for (text, value) in bias {
+        // Values the id form ignores are dropped first: added to a ban they would make NaN.
+        for (text, value) in bias where value.isFinite || value == -.infinity {
             for id in Set(tokenizer.encode(text: text, addSpecialTokens: false)) {
                 ids[id, default: 0] += value
             }
@@ -514,8 +576,8 @@ extension GenerationComponents {
     ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
     ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
     ///   - specialTokens: Tokens that are never removed, usually from
-    ///     ``XTCProcessor/specialTokens(of:)``.
-    ///   - seed: A seed for repeatable results.
+    ///     ``XTCProcessor/specialTokens(of:)-(ModelContext)``.
+    ///   - seed: A seed for repeatable results. Without one, each generation draws a new seed.
     public func appendingXTC(
         probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
     ) throws -> Self {
@@ -523,7 +585,13 @@ extension GenerationComponents {
             probability: probability, threshold: threshold, specialTokens: specialTokens,
             seed: seed)
         guard probability > 0 else { return self }
-        return appendingLogitProcessor { xtc }
+        guard seed == nil else { return appendingLogitProcessor { xtc } }
+        // Each generation draws its own chances, as a new processor would.
+        return appendingLogitProcessor {
+            var fresh = xtc
+            fresh.random = XTCProcessor.RandomNumbers(seed: UInt64.random(in: 0 ... UInt64.max))
+            return fresh
+        }
     }
 
     /// Returns a copy with a ``TopNSigmaProcessor``.
