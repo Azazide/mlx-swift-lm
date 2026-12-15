@@ -26,7 +26,9 @@ struct KimiLinearTests {
     static func makeModel() throws -> KimiLinearModel {
         let config = try JSONDecoder().decode(
             KimiLinearConfiguration.self, from: Data(configJSON.utf8))
-        let model = KimiLinearModel(config)
+        // The weights come from their own random state, so the tests that run beside this one cannot
+        // change them.
+        let model = withRandomState(MLXRandom.RandomState(seed: 0)) { KimiLinearModel(config) }
         eval(model)
         return model
     }
@@ -46,11 +48,8 @@ struct KimiLinearTests {
         let stepped = concatenated(parts, axis: 1)
         eval(full, stepped)
         #expect(full.shape == [1, 10, 64])
-        // The GPU multiplies a float32 batch of rows with less precision than a single row, so the
-        // chunks and the single steps differ by rounding alone (about 5e-3 on outputs near 2). A
-        // wrong recurrence or cache moves the outputs by their own size.
         let diff = abs(full - stepped).max().item(Float.self)
-        #expect(diff < 2e-2)
+        #expect(diff < MatmulPrecision.splitTolerance)
     }
 
     @Test("Kimi Linear matches the Python reference")

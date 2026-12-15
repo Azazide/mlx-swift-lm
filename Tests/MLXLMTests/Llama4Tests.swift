@@ -196,7 +196,7 @@ final class Llama4Tests: XCTestCase {
     }
 
     func testCachedDecodeMatchesFullForwardPastChunkSize() throws {
-        let model = try makeModel()
+        let model = try withRandomState(MLXRandom.RandomState(seed: 0)) { try makeModel() }
         eval(model)
         let inputs = tokens(24)
         let full = model(inputs, cache: nil)
@@ -213,7 +213,7 @@ final class Llama4Tests: XCTestCase {
         let cached = MLX.stacked(steps, axis: 1)
         let expected = full[0..., 11...]
         XCTAssertEqual(cached.shape, expected.shape)
-        XCTAssertTrue(allClose(cached, expected, rtol: 1e-3, atol: 1e-4).item(Bool.self))
+        assertClose(cached, expected, rtol: 1e-3, atol: 1e-4, reducedAtol: 2e-2)
         XCTAssertGreaterThan((cache[0] as! ChunkedKVCache).startPosition, 0)
         XCTAssertTrue(MLX.isFinite(cached).all().item(Bool.self))
     }
