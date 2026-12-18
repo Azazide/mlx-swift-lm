@@ -12,6 +12,9 @@ struct NemoChonkCheckpoint {
     private let recurrent: Set<String>
     private let widths: [String: [(String, Int)]]
     private let maxForget: Float
+    private let heads: Int
+    private let reflections: Int
+    private let kernelSize: Int
 
     init(data: Data) throws {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -22,6 +25,7 @@ struct NemoChonkCheckpoint {
             let norm = text["rms_norm_eps"] as? NSNumber,
             let forget = text["wide_residual_max_forget"] as? NSNumber,
             let heads = text["linear_num_key_heads"] as? Int,
+            let kernelSize = text["linear_conv_kernel_dim"] as? Int,
             let kd = text["linear_key_head_dim"] as? Int,
             let vd = text["linear_value_head_dim"] as? Int,
             let count = text["linear_num_householder"] as? Int,
@@ -51,6 +55,9 @@ struct NemoChonkCheckpoint {
         } else {
             supportsMTP = false
         }
+        self.heads = heads
+        reflections = count
+        self.kernelSize = kernelSize
         hiddenSize = hidden
         epsilon = norm.floatValue
         maxForget = forget.floatValue
@@ -100,6 +107,12 @@ struct NemoChonkCheckpoint {
         try language.validateModelConfiguration()
     }
 
+    // oQ stores each head's reflections together. The recurrence processes one
+    // reflection across all heads. Convert rows once, including scales and offsets.
+    private func reflectionMajor(_ rows: MLXArray) -> MLXArray {
+        rows.reshaped(heads, reflections, -1).swappedAxes(0, 1).reshaped(rows.shape)
+    }
+
     func prepare(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try source.mapNames { name in
             if !supportsMTP && name.hasPrefix("language_model.mtp.") { return nil }
@@ -130,10 +143,30 @@ struct NemoChonkCheckpoint {
                 }
                 var start = 0
                 for (name, size) in rows {
+                    let part = tensor[start ..< (start + size)]
+                    let reflected =
+                        projection != "qkv_proj"
+                        && (name == "k_proj" || name == "v_proj" || name == "beta_proj")
                     checkpoint.weights["\(prefix)\(name).\(suffix)"] =
-                        tensor[start ..< (start + size)]
+                        reflected ? reflectionMajor(part) : part
                     start += size
                 }
+            } else if key.hasSuffix(".linear_attn.conv1d.weight"), let packed = widths["wqkv_gate"]
+            {
+                // The depthwise filters follow the Q, K and V rows, without the output gate.
+                let channels = packed.dropLast().reduce(0) { $0 + $1.1 }
+                guard tensor.shape == [channels, kernelSize, 1] else {
+                    throw ModelFactoryError.invalidConfiguration(
+                        "Invalid convolution shape in \(key).")
+                }
+                let q = packed[0].1
+                let v = q + packed[1].1
+                checkpoint.weights[key] = concatenated(
+                    [
+                        tensor[..<q], reflectionMajor(tensor[q ..< v]),
+                        reflectionMajor(tensor[v...]),
+                    ], axis: 0)
+                continue
             } else if suffix == "read_logit" {
                 let target = (layer + ".read_weight")
                     .replacingOccurrences(

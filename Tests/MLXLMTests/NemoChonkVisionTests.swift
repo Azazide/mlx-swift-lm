@@ -57,6 +57,39 @@ struct NemoChonkVisionTests {
         }
     }
 
+    @Test func packedReflectionsKeepChannelsAligned() throws {
+        let checkpoint = try NemoChonkCheckpoint(data: Self.config)
+        let layer = "language_model.model.layers.0."
+        let src = layer + "self_attn."
+        let dst = layer + "linear_attn."
+        let rows = MLXArray(0 ..< 512).reshaped(512, 1)
+        var weights = [String: MLXArray]()
+        for suffix in ["weight", "scales", "biases"] {
+            weights[src + "wqkv_gate." + suffix] = rows
+            weights[src + "w_decay_beta." + suffix] = rows[..<8]
+        }
+        weights[src + "conv1d.weight"] = broadcast(
+            rows[..<448].reshaped(448, 1, 1), to: [448, 4, 1])
+        let output = try checkpoint.prepare(.init(weights: weights)).weights
+        // Two heads, three reflections per head, 32 channels per K or V vector.
+        let order = [0, 3, 1, 4, 2, 5]
+        let conv = try #require(output[dst + "conv1d.weight"])
+        for suffix in ["weight", "scales", "biases"] {
+            let beta = try #require(output[dst + "beta_proj." + suffix])
+            #expect(beta.asArray(Int32.self) == order.map { Int32($0 + 2) })
+            for (name, offset) in [("k_proj", 64), ("v_proj", 256)] {
+                let projection = try #require(output[dst + name + "." + suffix])
+                for (i, channel) in order.enumerated() {
+                    let expected = offset + channel * 32
+                    #expect(projection[i * 32, 0].item(Int.self) == expected)
+                    #expect(conv[offset + i * 32, 3, 0].item(Int.self) == expected)
+                }
+            }
+        }
+        weights[src + "conv1d.weight"] = MLXArray.zeros([448, 1, 4])
+        #expect(throws: ModelFactoryError.self) { try checkpoint.prepare(.init(weights: weights)) }
+    }
+
     @Test func imagePrefill() throws {
         let model = try NemoChonkVLM(data: Self.config)
         func run(_ step: Int, _ pixels: MLXArray) throws -> MLXArray {
