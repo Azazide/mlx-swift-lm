@@ -814,7 +814,11 @@ private final class NemoChonkModelInner: Module {
     }
 
     func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
-        var streams = expandedDimensions(embedTokens(tokens), axis: 2)
+        forward(embedTokens(tokens), cache: cache)
+    }
+
+    func forward(_ embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
+        var streams = expandedDimensions(embeddings, axis: 2)
         for (i, layer) in layers.enumerated() { streams = layer(streams, cache: cache?[i]) }
         return norm(readStreams(streams, headReadWeight))
     }
@@ -837,6 +841,13 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         lmHead(model(inputs, cache: cache))
+    }
+
+    package func embed(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
+
+    package func prefill(_ embeddings: MLXArray, cache: [KVCache]) -> MLXArray {
+        let hidden = model.forward(embeddings, cache: cache)
+        return lmHead(hidden[0..., (-1)..., 0...])
     }
 
     public func nextTokenLogits(
