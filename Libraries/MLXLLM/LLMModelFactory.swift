@@ -153,6 +153,7 @@ public enum LLMTypeRegistry {
             "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
             "nemotron_labs_diffusion": create(
                 NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
+            "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
             "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
             "kimi_linear": create(KimiLinearConfiguration.self, KimiLinearModel.init),
             "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
