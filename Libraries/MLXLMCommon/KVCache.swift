@@ -93,7 +93,7 @@ public protocol KVCache: Evaluatable {
 
     /// Maximum number of newest positions that can be removed with an exact rewind.
     ///
-    /// Unlike ``isTrimmable``, this can describe a bounded rewind into retained history.
+    /// Unlike ``/MLXLMCommon/KVCache/isTrimmable``, this can describe a bounded rewind into retained history.
     var maxTrimCount: Int { get }
 
     /// Predict whether this cache can still be trimmed after appending `positions`.
@@ -1740,13 +1740,17 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 try promptCacheInteger(metaState[0], className: "ChunkedKVCache")
             }
-        _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let startPosition = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let tokenCount = state.first?.dim(2) ?? 0
+        guard startPosition >= 0, tokenCount <= Int.max - startPosition else {
+            throw KVCacheError(message: "Corrupt prompt cache: invalid ChunkedKVCache position.")
+        }
 
         let cache = ChunkedKVCache(chunkSize: chunkSize)
-        cache.metaState = metaState
         if !state.isEmpty {
             cache.state = state
         }
+        cache.metaState = metaState
         return cache
     }
 
@@ -1761,13 +1765,14 @@ public class ChunkedKVCache: KVCacheSimple {
     }
 
     public func maybeTrimFront() {
-        guard let keys = self.keys, let chunkSize = chunkSize else { return }
-        let valid = offset - startPosition
-        guard valid > chunkSize else { return }
-        let trim = valid - chunkSize
-        startPosition += trim
-        self.keys = keys[.ellipsis, trim ..< valid, 0...]
-        self.values = values?[.ellipsis, trim ..< valid, 0...]
+        let count = maxTrimCount
+        guard let keys, let values, let chunkSize, chunkSize >= 0, count > chunkSize
+        else { return }
+
+        let first = count - chunkSize
+        self.keys = keys[.ellipsis, first ..< count, 0...]
+        self.values = values[.ellipsis, first ..< count, 0...]
+        startPosition += first
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1806,25 +1811,6 @@ public class ChunkedKVCache: KVCacheSimple {
         return (self.keys![.ellipsis, ..<end, 0...], self.values![.ellipsis, ..<end, 0...])
     }
 
-    public override var state: [MLXArray] {
-        get {
-            guard let keys = self.keys, let values = self.values else { return [] }
-            let valid = offset - startPosition
-            if valid == keys.dim(2) {
-                return [keys, values]
-            }
-            return [keys[.ellipsis, ..<valid, 0...], values[.ellipsis, ..<valid, 0...]]
-        }
-        set {
-            guard newValue.count == 2 else {
-                fatalError("ChunkedKVCache state must have exactly 2 arrays (keys, values)")
-            }
-            self.keys = newValue[0]
-            self.values = newValue[1]
-            self.offset = newValue[0].dim(2) + startPosition
-        }
-    }
-
     public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
         guard let keys, let values else { return nil }
         let count = Swift.min(offset - startPosition, keys.dim(2))
@@ -1834,9 +1820,22 @@ public class ChunkedKVCache: KVCacheSimple {
         )
     }
 
+    public override var state: [MLXArray] {
+        get {
+            guard let window = currentKeyValues() else { return [] }
+            return [window.keys, window.values]
+        }
+        set {
+            super.state = newValue
+            offset += startPosition
+        }
+    }
+
+    public override var maxTrimCount: Int { offset - startPosition }
+
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        let trimmed = min(offset - startPosition, n)
+        let trimmed = min(maxTrimCount, n)
         offset -= trimmed
         return trimmed
     }
@@ -1844,11 +1843,11 @@ public class ChunkedKVCache: KVCacheSimple {
     public override func copy() -> any KVCache {
         let new = ChunkedKVCache(chunkSize: chunkSize)
         new.step = self.step
-        new.metaState = self.metaState
         let s = self.state
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
         }
+        new.metaState = self.metaState
         return new
     }
 
@@ -1866,7 +1865,9 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 self.chunkSize = Int(newValue[0])
             }
+            let tokenCount = maxTrimCount
             self.startPosition = Int(newValue[1]) ?? 0
+            offset = startPosition + tokenCount
         }
     }
 }
