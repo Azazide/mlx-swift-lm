@@ -793,6 +793,26 @@ private final class NemoChonkModelInner: Module {
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
 
+    override func update(
+        modules: ModuleChildren, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        var modules = modules
+        // Expert-only checkpoints leave gaps for dense blocks. MLXNN expects a
+        // dictionary for every block when recursively replacing submodules.
+        if case .array(let updates) = modules["layers"],
+            updates.contains(where: { if case .dictionary = $0 { true } else { false } })
+        {
+            modules["layers"] = .array(
+                updates.map { item in
+                    if case .none = item { return .dictionary([:]) }
+                    return item
+                })
+        }
+        return try super.update(
+            modules: modules, verify: verify, path: path, modulePath: modulePath)
+    }
+
     func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
         var streams = expandedDimensions(embedTokens(tokens), axis: 2)
         for (i, layer) in layers.enumerated() { streams = layer(streams, cache: cache?[i]) }
