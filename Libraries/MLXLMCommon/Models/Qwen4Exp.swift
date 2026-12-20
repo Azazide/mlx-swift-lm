@@ -170,9 +170,10 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
         // transformers saves the QSA layers as "indexed_attention".
         let explicitLayerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)?
             .map { $0 == "indexed_attention" ? "full_attention" : $0 }
+        // A negative interval gives the same layers as its magnitude, as it always has.
         layerTypes = try HybridAttentionSchedule(
             hiddenLayerCount: hiddenLayers,
-            fullAttentionInterval: fullAttentionInterval,
+            fullAttentionInterval: Int(clamping: fullAttentionInterval.magnitude),
             explicitLayerTypes: explicitLayerTypes?.isEmpty == false ? explicitLayerTypes : nil
         ).layerTypes
 
@@ -289,6 +290,13 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         }
         guard args.mropeSection.count == 3 else {
             throw invalid("rope_parameters.mrope_section must have 3 entries")
+        }
+        // These size the rotary arrays.
+        guard args.headDim > 0, args.partialRotaryFactor > 0, args.partialRotaryFactor <= 1 else {
+            throw invalid("head_dim must be positive and partial_rotary_factor in (0, 1]")
+        }
+        guard args.mropeSection.allSatisfy({ (0 ... args.headDim).contains($0) }) else {
+            throw invalid("rope_parameters.mrope_section entries must be between 0 and head_dim")
         }
     }
 }
@@ -474,6 +482,24 @@ private final class Qwen4ExpFusedProjection {
         return sizes.map { size in
             defer { start += size }
             return projected[.ellipsis, start ..< (start + size)]
+        }
+    }
+}
+
+/// The fusion state some compiled traces were built with. Concurrent evaluations share it, so
+/// it is read and written under a lock.
+final class Qwen4ExpTracedFusion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: [Bool]?
+
+    /// Drop `traces` when `state` differs from the one they were built with.
+    func validate(_ traces: [any CompiledTraceInvalidating], for state: [Bool]) {
+        lock.withLock {
+            guard self.state != state else { return }
+            for trace in traces {
+                trace.invalidate()
+            }
+            self.state = state
         }
     }
 }
@@ -1268,15 +1294,11 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         guard x.size == x.dim(-1) else { return forward(x) }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
-        let fused = fusionState
-        if tracedWithFusion != fused {
-            compiledForward.invalidate()
-            tracedWithFusion = fused
-        }
+        tracedFusion.validate([compiledForward], for: fusionState)
         return compiledForward(self, x)
     }
 
-    private var tracedWithFusion: [Bool]?
+    private let tracedFusion = Qwen4ExpTracedFusion()
     private let compiledForward = CompiledTrace<Qwen4ExpSparseMoeBlock>(
         state: { [$0] + $0.fusedModules }
     ) { block, arguments in
@@ -1954,20 +1976,15 @@ private final class Qwen4ExpDecoderLayer: Module {
     private var fusedModules: [Module] {
         (linearAttn?.fusedModules ?? []) + (selfAttn?.fusedModules ?? []) + mlp.fusedModules
     }
-    private var tracedFusionState: [Bool]?
+    private let tracedFusion = Qwen4ExpTracedFusion()
 
     /// Drop the traces when a projection fusion changed since they were built.
     private func validateTraces() {
-        let state = fusionState
-        if tracedFusionState != state {
-            for trace in [
+        tracedFusion.validate(
+            [
                 compiledLinearLayer, compiledLinearCheckpointLayer, compiledAttentionInput,
                 compiledAttentionOutput,
-            ] {
-                trace.invalidate()
-            }
-            tracedFusionState = state
-        }
+            ], for: fusionState)
     }
 
     private let compiledLinearLayer = CompiledTrace<Qwen4ExpDecoderLayer>(
