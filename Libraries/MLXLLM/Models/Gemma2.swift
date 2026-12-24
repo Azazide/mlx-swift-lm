@@ -65,7 +65,7 @@ class Gemma2Attention: Module {
 
         var output: MLXArray
         if let cache = cache as? QuantizedKVCacheProtocol {
-            // The shared quantized attention has no soft cap on the scores.
+            // `quantizedScaledDotProductAttention` has no soft cap on the scores.
             let (quantizedKeys, quantizedValues) = cache.updateQuantized(
                 keys: keys, values: values)
             func multiply(
