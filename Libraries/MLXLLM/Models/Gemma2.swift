@@ -58,7 +58,19 @@ class Gemma2Attention: Module {
         queries = applyRotaryPosition(rope, to: queries, offset: offset)
         keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
-        if let cache {
+        if let quantizedCache = cache as? QuantizedKVCacheProtocol {
+            // The soft-capped scores below need dense keys and values.
+            let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
+                keys: keys, values: values)
+            keys = dequantized(
+                quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                groupSize: quantizedCache.groupSize, bits: quantizedCache.bits,
+                mode: quantizedCache.mode, dtype: queries.dtype)
+            values = dequantized(
+                quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                groupSize: quantizedCache.groupSize, bits: quantizedCache.bits,
+                mode: quantizedCache.mode, dtype: queries.dtype)
+        } else if let cache {
             (keys, values) = cache.update(keys: keys, values: values)
         }
 
