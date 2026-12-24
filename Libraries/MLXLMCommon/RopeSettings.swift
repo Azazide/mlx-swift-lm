@@ -56,10 +56,8 @@ package struct RopeSettings: Decodable {
             try entry?["partial_rotary_factor"]?.asFloat()
             ?? container.decodeIfPresent(Float.self, forKey: .partialRotaryFactor)
 
-        // `initializeRope` has no dynamic scaling, which leaves the embedding unchanged
-        // up to `max_position_embeddings`.
         let type = parameters?["rope_type"] ?? parameters?["type"]
-        let unscaled: [StringOrNumber?] = [nil, .string("default"), .string("dynamic")]
+        let unscaled: [StringOrNumber?] = [nil, .string("default")]
         self.scaling = unscaled.contains(type) ? scaling : parameters
     }
 }

@@ -114,14 +114,23 @@ struct RopeSettingsTests {
         #expect(both.ropeTheta == 20_000)
     }
 
-    @Test func dynamicScalingInRopeParametersKeepsTheDefaultEmbedding() throws {
+    @Test func dynamicScalingIsReadFromRopeParameters() throws {
         let rope = """
             "rope_parameters": {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 500000.0}
             """
         let llama = try configuration(LlamaConfiguration.self, rope)
         #expect(llama.ropeTheta == 500_000)
-        #expect(llama.ropeScaling == nil)
-        #expect(try configuration(Qwen2Configuration.self, rope).ropeScaling == nil)
+        #expect(llama.ropeScaling?["rope_type"] == .string("dynamic"))
+        #expect(llama.ropeScaling?["factor"]?.asFloat() == 2)
+
+        #expect(try configuration(Qwen2Configuration.self, rope).ropeScaling != nil)
+        #expect(try configuration(Qwen3Configuration.self, rope).ropeScaling != nil)
+        #expect(try configuration(Qwen3MoEConfiguration.self, rope).ropeScaling != nil)
+
+        let layer = initializeRope(
+            dims: 16, base: llama.ropeTheta, traditional: false, scalingConfig: llama.ropeScaling,
+            maxPositionEmbeddings: 4096)
+        #expect(layer is DynamicNTKScalingRoPE)
     }
 
     @Test func aPhiEntryWithUnusedValuesStillLoads() throws {

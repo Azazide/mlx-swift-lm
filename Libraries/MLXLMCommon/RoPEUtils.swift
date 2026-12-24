@@ -11,7 +11,7 @@ import MLXNN
 
 private let yarnTypes: Set<String> = ["yarn", "deepseek_yarn", "telechat3-yarn"]
 private let supportedRoPETypes: Set<String> = Set([
-    "default", "linear", "proportional", "llama3", "longrope", "mrope",
+    "default", "linear", "dynamic", "proportional", "llama3", "longrope", "mrope",
 ]).union(yarnTypes)
 
 private func ropeType(in scalingConfig: [String: StringOrNumber]?) -> String? {
