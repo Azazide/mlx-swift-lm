@@ -559,18 +559,15 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
         super.init()
     }
 
-    /// A raw key row and any position row for each token, and a pooled row for each block.
-    /// Each buffer grows in steps of `step` rows on its own, so each can hold up to `step - 1`
-    /// rows more.
+    /// A raw key row for each token and a pooled row for each block, plus a position row for
+    /// each token once an image is seen. The key buffers grow in steps of `step` rows on their
+    /// own, so each can hold up to `step - 1` rows more.
     var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) {
         guard let keys, keys.dim(1) > 0 else { return (0, 0) }
         let row = keys.nbytes / keys.dim(1)
-        let positionRow = positions.map { $0.nbytes / $0.dim(1) } ?? 0
         let ratio = Swift.max(compressRatio, 1)
-        return (
-            row + positionRow + (row + ratio - 1) / ratio,
-            (step - 1) * (2 * row + positionRow)
-        )
+        let positionRow = positions.map { $0.dim(1) > 0 ? $0.nbytes / $0.dim(1) : 0 } ?? 0
+        return (row + (row + ratio - 1) / ratio + positionRow, 2 * (step - 1) * row)
     }
 
     /// Whether the cache keeps token positions: an image has been seen.
@@ -2644,7 +2641,11 @@ package final class Qwen4ExpMTPPredictor: Module {
     }
 
     package func newCache() -> [KVCache] {
-        layers.map { _ in CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache()) }
+        layers.map { _ in
+            CacheList(
+                KVCacheSimple(),
+                Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
+        }
     }
 
     /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *

@@ -157,6 +157,16 @@ public enum LLMTypeRegistry {
                 NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
             "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
             "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
+            "kimi_linear": create(KimiLinearConfiguration.self, KimiLinearModel.init),
+            "kimi_k2": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
+            "kimi_k25": create(KimiK25Configuration.self, KimiK25Model.init),
+            "deepseek_v32": create(DeepseekV32Configuration.self, DeepseekV32Model.init),
+            "minimax_m2": create(MiniMaxConfiguration.self, MiniMaxModel.init),
+            "seed_oss": create(LlamaConfiguration.self, LlamaModel.init),
+            "glm_moe_dsa": create(GlmMoeDsaConfiguration.self, GlmMoeDsaModel.init),
+            "ernie4_5_moe": create(Ernie45MoEConfiguration.self, Ernie45MoEModel.init),
+            "llama4": create(Llama4Configuration.self, Llama4Model.init),
+            "llama4_text": create(Llama4TextOnlyConfiguration.self, Llama4TextModel.init),
         ],
         pipeliners: [
             "llama": pipeliner(

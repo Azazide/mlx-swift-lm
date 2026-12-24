@@ -73,22 +73,31 @@ class Ernie45Attention: Module {
 
     let rope: RoPELayer
 
-    public init(_ args: Ernie45Configuration) {
-        let dim = args.hiddenSize
-        self.nHeads = args.numAttentionHeads
-        self.nKVHeads = args.numKeyValueHeads
-        self.headDim = args.headDim ?? (dim / args.numAttentionHeads)
-        self.scale = pow(Float(headDim), -0.5)
+    public convenience init(_ args: Ernie45Configuration) {
+        self.init(
+            dim: args.hiddenSize, heads: args.numAttentionHeads, kvHeads: args.numKeyValueHeads,
+            headDim: args.headDim, useBias: args.useBias, ropeTheta: args.ropeTheta,
+            maxPositionEmbeddings: args.maxPositionEmbeddings)
+    }
 
-        self._qProj.wrappedValue = Linear(dim, nHeads * headDim, bias: args.useBias)
-        self._kProj.wrappedValue = Linear(dim, nKVHeads * headDim, bias: args.useBias)
-        self._vProj.wrappedValue = Linear(dim, nKVHeads * headDim, bias: args.useBias)
-        self._oProj.wrappedValue = Linear(nHeads * headDim, dim, bias: args.useBias)
+    init(
+        dim: Int, heads: Int, kvHeads: Int, headDim: Int?, useBias: Bool, ropeTheta: Float,
+        maxPositionEmbeddings: Int
+    ) {
+        self.nHeads = heads
+        self.nKVHeads = kvHeads
+        self.headDim = headDim ?? (dim / heads)
+        self.scale = pow(Float(self.headDim), -0.5)
+
+        self._qProj.wrappedValue = Linear(dim, nHeads * self.headDim, bias: useBias)
+        self._kProj.wrappedValue = Linear(dim, nKVHeads * self.headDim, bias: useBias)
+        self._vProj.wrappedValue = Linear(dim, nKVHeads * self.headDim, bias: useBias)
+        self._oProj.wrappedValue = Linear(nHeads * self.headDim, dim, bias: useBias)
 
         self.rope = initializeRope(
-            dims: headDim, base: args.ropeTheta,
+            dims: self.headDim, base: ropeTheta,
             traditional: true, scalingConfig: nil,
-            maxPositionEmbeddings: args.maxPositionEmbeddings)
+            maxPositionEmbeddings: maxPositionEmbeddings)
     }
 
     public func callAsFunction(

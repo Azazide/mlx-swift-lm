@@ -71,8 +71,11 @@ let package = Package(
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
+        // The commit that defines NDEBUG in release builds of Cmlx (mlx-swift#537, merged after 0.33.1);
+        // without it the decode of Qwen 3.5 is about a quarter slower. Back to a release once one has it.
         .package(
-            url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.1"),
+            url: "https://github.com/ml-explore/mlx-swift",
+            revision: "5062160f61fc7e5d9e0612ad507f3b412085200b",
             traits: [.trait(name: "JACCL", condition: .when(traits: ["JACCL"]))]
         ),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
@@ -97,6 +100,7 @@ let package = Package(
         .target(
             name: "MLXVLM",
             dependencies: [
+                "MLXLLM",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),

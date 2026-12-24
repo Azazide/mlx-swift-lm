@@ -1755,7 +1755,9 @@ public class ChunkedKVCache: KVCacheSimple {
     }
 
     private var chunkSize: Int?
-    private var startPosition: Int = 0
+
+    /// Absolute position of the first cached token.
+    public private(set) var startPosition: Int = 0
 
     public init(chunkSize: Int? = nil) {
         self.chunkSize = chunkSize
