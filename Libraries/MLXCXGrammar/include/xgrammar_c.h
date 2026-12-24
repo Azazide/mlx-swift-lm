@@ -186,7 +186,9 @@ void xg_grammar_compiler_free(XGGrammarCompiler *compiler);
  * max_whitespace unset). On schema failure the thread-local error
  * buffer is populated and a discriminated status (typically
  * `XG_ERR_INVALID_JSON_SCHEMA`) is returned; `*out_compiled` is left
- * untouched.
+ * untouched. A schema that nests objects and arrays deeper than 256
+ * levels is refused with that status: xgrammar's compile time grows
+ * with the cube of the depth.
  */
 XGStatus xg_compile_json_schema(
     XGGrammarCompiler *compiler,
@@ -232,6 +234,10 @@ void xg_compiled_grammar_free(XGCompiledGrammar *compiled);
  * buffer retrieved via `xg_last_error_message`, which surfaces on the
  * Swift side as `XGError.constraintCompilationFailed`.
  *
+ * A `Regex(...)` in the grammar is held to the checks of a schema
+ * `pattern`, and a repetition count past INT32_MAX is refused; both
+ * return `XG_ERR_INTERNAL` like a parse error.
+ *
  * On success, `*out_compiled` is set to a freshly allocated handle
  * and `XG_OK` is returned. On failure, `*out_compiled` is left
  * untouched.
@@ -269,6 +275,10 @@ XGStatus xg_compile_grammar_from_ebnf(
  * this call's default error of `XG_ERR_INTERNAL`. In both cases the
  * parser's message is captured into the thread-local buffer retrieved
  * via `xg_last_error_message`.
+ *
+ * A `grammar` format in the Lark syntax is refused with
+ * `XG_ERR_INTERNAL`: its `%json` schemas and regular expressions would
+ * reach xgrammar without the checks the other formats get.
  *
  * On success, `*out_compiled` is set to a freshly allocated handle
  * and `XG_OK` is returned. On failure, `*out_compiled` is left

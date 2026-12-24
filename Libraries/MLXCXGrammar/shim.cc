@@ -23,6 +23,8 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <grammar_impl.h>
+#include <grammar_parser.h>
 #include <picojson.h>
 #include <support/json_parse.h>
 
@@ -31,6 +33,7 @@
 #include <pthread/qos.h>
 #endif
 
+#include <any>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -124,6 +127,18 @@ struct UnsupportedPatternError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Thrown for a schema that nests deeper than `kMaxSchemaDepth`.
+struct UnsupportedSchemaError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Thrown for a grammar with a `Regex(...)` the pattern checks refuse, or with a
+// repetition count xgrammar narrows to an int. Like a grammar that does not
+// parse, it maps to the calling function's default error.
+struct UnsupportedGrammarError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ExceptionMapping {
     const std::type_info *type;
     XGStatus status;
@@ -134,6 +149,7 @@ const ExceptionMapping kExceptionMappings[] = {
     {&typeid(xgrammar::InvalidStructuralTagError), XG_ERR_INVALID_STRUCTURAL_TAG},
     {&typeid(xgrammar::InvalidJSONError), XG_ERR_INVALID_JSON},
     {&typeid(UnsupportedPatternError), XG_ERR_INVALID_JSON_SCHEMA},
+    {&typeid(UnsupportedSchemaError), XG_ERR_INVALID_JSON_SCHEMA},
     // Not an input error, whatever the calling function's error domain.
     {&typeid(CompileThreadError), XG_ERR_INTERNAL},
 };
@@ -287,18 +303,59 @@ bool HasUnsupportedSize(const std::string &pattern) {
     return false;
 }
 
-void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+// Why the checks above refuse `pattern`, or nothing when they accept it.
+std::optional<std::string> UnsupportedPatternReason(
+    const std::string &pattern, const char *keyword
+) {
     if (HasLookaround(pattern)) {
-        throw UnsupportedPatternError(
-            std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
-            + pattern
-        );
+        // A pattern can be megabytes long; its start is enough to find it.
+        return std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
+            + pattern.substr(0, 80);
     }
     if (HasUnsupportedSize(pattern)) {
-        throw UnsupportedPatternError(
-            std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
-            + " levels or a repetition bound past INT32_MAX in " + keyword
-        );
+        return std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
+            + " levels or a repetition bound past INT32_MAX in " + keyword;
+    }
+    return std::nullopt;
+}
+
+void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+    if (const auto reason = UnsupportedPatternReason(pattern, keyword)) {
+        throw UnsupportedPatternError(*reason);
+    }
+}
+
+// Throws UnsupportedGrammarError for an EBNF grammar with a `Regex(...)` the
+// pattern checks refuse: xgrammar compiles it like a schema `pattern`. Also
+// throws for a repetition count past INT32_MAX, which the parser narrows to an
+// int, so `"a"{4294967297}` would match one "a". Leaves a grammar that does
+// not parse to xgrammar, which reports it.
+void RejectUnsupportedGrammar(const std::string &ebnf, const std::string &root_rule_name) {
+    std::vector<xgrammar::EBNFLexer::Token> tokens;
+    std::optional<xgrammar::Grammar> parsed;
+    try {
+        tokens = xgrammar::EBNFLexer().Tokenize(ebnf);
+        parsed = xgrammar::ParseEBNF(ebnf, root_rule_name);
+    } catch (const std::exception &) {
+        return;
+    }
+    for (const auto &token : tokens) {
+        if (token.type != xgrammar::EBNFLexer::TokenType::IntegerLiteral) continue;
+        const auto *count = std::any_cast<int64_t>(&token.value);
+        if (count != nullptr && *count > static_cast<int64_t>(INT32_MAX)) {
+            throw UnsupportedGrammarError(
+                "A repetition count past INT32_MAX in a grammar: " + token.lexeme
+            );
+        }
+    }
+    const xgrammar::Grammar &grammar = *parsed;
+    for (int32_t id = 0; id < grammar->NumGrammarExprs(); ++id) {
+        const auto expression = grammar->GetGrammarExpr(id);
+        if (expression.type != xgrammar::Grammar::Impl::GrammarExprType::kRegex) continue;
+        const std::string pattern = grammar->GetRegexString(expression);
+        if (const auto reason = UnsupportedPatternReason(pattern, "Regex")) {
+            throw UnsupportedGrammarError(*reason);
+        }
     }
 }
 
@@ -358,6 +415,16 @@ const picojson::value *ResolveLocalRef(const picojson::value &root, const std::s
     }
 }
 
+// Whether xgrammar reads the `pattern` of `schema`. `$ref`, `const` and `enum`
+// each take the whole schema before its type is looked at, and only a string
+// has a pattern.
+bool ReadsPattern(const picojson::object &schema) {
+    if (schema.count("$ref") || schema.count("const") || schema.count("enum")) return false;
+    const auto type = schema.find("type");
+    return type == schema.end() || !type->second.is<std::string>()
+        || type->second.get<std::string>() == "string";
+}
+
 // Throws UnsupportedPatternError for a lookaround in a `pattern` or a
 // `patternProperties` key that xgrammar compiles from `schema`. Follows the
 // keywords xgrammar compiles subschemas from and the local `$ref`s it
@@ -373,9 +440,10 @@ void RejectLookaroundPatterns(const picojson::value &root) {
         const picojson::value &schema = *pending.back();
         pending.pop_back();
         if (!schema.is<picojson::object>() || !visited.insert(&schema).second) continue;
+        const bool reads_pattern = ReadsPattern(schema.get<picojson::object>());
         for (const auto &[key, member] : schema.get<picojson::object>()) {
             if (key == "pattern" && member.is<std::string>()) {
-                ThrowIfLookaround(member.get<std::string>(), "pattern");
+                if (reads_pattern) ThrowIfLookaround(member.get<std::string>(), "pattern");
             } else if (key == "$ref" && member.is<std::string>()) {
                 if (const auto *target = ResolveLocalRef(root, member.get<std::string>())) {
                     walk(*target);
@@ -401,8 +469,48 @@ void RejectLookaroundPatterns(const picojson::value &root) {
     }
 }
 
-// Applies RejectLookaroundPatterns to every `json_schema` of a structural
-// tag, and the same checks to the pattern of every `regex` format.
+// The most levels of objects and arrays a JSON schema may nest. xgrammar's
+// compile time grows with the cube of the depth, to about 7 seconds at 400
+// levels and 53 at 800 in a debug build on an M4 Max, long before its
+// recursion limit of 10,000.
+constexpr size_t kMaxSchemaDepth = 256;
+
+// Throws UnsupportedSchemaError when `schema` nests objects and arrays deeper
+// than `kMaxSchemaDepth`.
+void RejectDeepSchema(const picojson::value &schema) {
+    std::vector<std::pair<const picojson::value *, size_t>> pending{{&schema, 1}};
+    while (!pending.empty()) {
+        const auto [value, depth] = pending.back();
+        pending.pop_back();
+        const bool is_array = value->is<picojson::array>();
+        if (!is_array && !value->is<picojson::object>()) continue;
+        if (depth > kMaxSchemaDepth) {
+            throw UnsupportedSchemaError(
+                "The schema nests deeper than " + std::to_string(kMaxSchemaDepth) + " levels"
+            );
+        }
+        if (is_array) {
+            for (const auto &item : value->get<picojson::array>()) {
+                pending.emplace_back(&item, depth + 1);
+            }
+        } else {
+            for (const auto &member : value->get<picojson::object>()) {
+                pending.emplace_back(&member.second, depth + 1);
+            }
+        }
+    }
+}
+
+// What a JSON schema must pass before xgrammar compiles it.
+void CheckSchema(const picojson::value &schema) {
+    RejectDeepSchema(schema);
+    RejectLookaroundPatterns(schema);
+}
+
+// Applies CheckSchema to every `json_schema` of a structural
+// tag, the same checks to the pattern of every `regex` format, and
+// RejectUnsupportedGrammar to every EBNF `grammar` format. Refuses a `grammar`
+// format in the Lark syntax.
 void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (tag.is<picojson::array>()) {
         for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
@@ -411,14 +519,29 @@ void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (!tag.is<picojson::object>()) return;
     const auto &object = tag.get<picojson::object>();
     const auto type = object.find("type");
+    const std::string format = type != object.end() && type->second.is<std::string>()
+        ? type->second.get<std::string>()
+        : "";
     const auto pattern = object.find("pattern");
-    if (type != object.end() && pattern != object.end() && type->second.is<std::string>()
-        && type->second.get<std::string>() == "regex" && pattern->second.is<std::string>()) {
+    if (format == "regex" && pattern != object.end() && pattern->second.is<std::string>()) {
         ThrowIfLookaround(pattern->second.get<std::string>(), "pattern");
+    }
+    const auto grammar = object.find("grammar");
+    const auto syntax = object.find("syntax");
+    const bool is_lark = syntax != object.end() && syntax->second.is<std::string>()
+        && syntax->second.get<std::string>() == "lark";
+    if (format == "grammar" && is_lark) {
+        // A Lark grammar embeds schemas in `%json` and regular expressions in
+        // `/.../`, and xgrammar exposes neither to check them: a lookahead in
+        // such a schema is dropped, and `/a{4294967297}/` matches one "a".
+        throw UnsupportedGrammarError("The Lark syntax of a grammar format is not supported");
+    }
+    if (format == "grammar" && grammar != object.end() && grammar->second.is<std::string>()) {
+        RejectUnsupportedGrammar(grammar->second.get<std::string>(), "root");
     }
     for (const auto &[key, member] : object) {
         if (key == "json_schema") {
-            RejectLookaroundPatterns(member);
+            CheckSchema(member);
         } else {
             RejectLookaroundPatternsInTag(member);
         }
@@ -448,9 +571,7 @@ XGStatus CompileSchemaInto(
         *out_wrapper = new XGWrapper{
             OnCompileStack([&] {
                 std::string schema(schema_json);
-                CheckParsedJSON(schema, [](const picojson::value &value) {
-                    RejectLookaroundPatterns(value);
-                });
+                CheckParsedJSON(schema, [](const picojson::value &value) { CheckSchema(value); });
                 return factory(schema);
             })
         };
@@ -660,6 +781,7 @@ XGStatus xg_compile_grammar_from_ebnf(
             ? std::string(root_rule_name)
             : std::string("root");
         *out_compiled = new XGCompiledGrammar{OnCompileStack([&] {
+            RejectUnsupportedGrammar(ebnf, root);
             return compiler->inner.CompileGrammar(xgrammar::Grammar::FromEBNF(ebnf, root));
         })};
         return XG_OK;

@@ -107,6 +107,46 @@ struct JSONSchemaConformanceTests {
         }
     }
 
+    /// A grammar's `Regex(...)` is compiled like a schema pattern, and the assertion dropped.
+    @Test func lookaroundInAGrammarRegexIsRejected() throws {
+        let tokenizer = try makeTokenizer()
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(
+                tokenizer: tokenizer, grammar: #"root ::= Regex("(?!bad)[a-z]+")"#)
+        }
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar",\
+            "grammar":"root ::= Regex(\\"(?!bad)[a-z]+\\")"}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+
+        let plain = try GrammarConstraint(
+            tokenizer: tokenizer, grammar: #"root ::= Regex("[a-z]+")"#)
+        for byte in "ok".utf8 {
+            _ = try plain.commitToken(Int32(byte))
+        }
+        #expect(try plain.computeMask().mask[0] & 1 == 1)
+    }
+
+    /// A Lark grammar carries schemas and regular expressions the checks cannot reach: the
+    /// lookahead of this schema was dropped, so the grammar accepted "bad".
+    @Test func larkGrammarFormatIsRefused() throws {
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar","syntax":"lark",\
+            "grammar":"start: %json {\\"type\\":\\"string\\",\\"pattern\\":\\"^(?!bad$)[a-z]+$\\"}"}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: tag)
+        }
+        let ebnf = """
+            {"type":"structural_tag","format":{"type":"grammar","syntax":"ebnf",\
+            "grammar":"root ::= [a-z]+"}}
+            """
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: ebnf)
+    }
+
     @Test(arguments: [#"\\(?=x"#, #"[(?=]x"#, #"(?<name>a)x"#, #"(?:a)x"#])
     func groupsThatAreNotLookaroundStillCompile(pattern: String) throws {
         let schema = #"{"type":"string","pattern":""# + pattern + #""}"#
@@ -122,6 +162,34 @@ struct JSONSchemaConformanceTests {
     ])
     func annotationsAndValuesAreNotReadAsSchemas(schema: String) throws {
         _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+    }
+
+    /// xgrammar reads a pattern only for a string that is not a `$ref`, a `const` or an
+    /// `enum`. Each schema accepts a value its pattern does not match, and compiles with a
+    /// lookahead there. If an update starts reading one of these patterns, the first
+    /// expectation fails and the lookahead check has to cover it.
+    @Test(arguments: [
+        (#"{"type":"integer","pattern":"PATTERN"}"#, "5"),
+        (#"{"enum":["a"],"pattern":"PATTERN"}"#, #""a""#),
+        (#"{"const":"a","pattern":"PATTERN"}"#, #""a""#),
+        (##"{"$ref":"#/$defs/s","pattern":"PATTERN","$defs":{"s":{"type":"string"}}}"##, #""a""#),
+    ])
+    func patternIsNotCheckedWhereItIsNotRead(schema: String, value: String) throws {
+        #expect(try accepts(schema.replacingOccurrences(of: "PATTERN", with: "^b$"), value))
+        #expect(try accepts(schema.replacingOccurrences(of: "PATTERN", with: "^(?!a)b$"), value))
+    }
+
+    @Test func lookaroundMessageKeepsTheStartOfALongPattern() throws {
+        let pattern = "(?=a)" + String(repeating: "a", count: 100_000)
+        do {
+            _ = try GrammarConstraint(
+                tokenizer: try makeTokenizer(),
+                jsonSchema: #"{"type":"string","pattern":"\#(pattern)"}"#)
+            Issue.record("a lookahead compiled")
+        } catch GrammarError.invalidJSONSchema(let message) {
+            #expect(message.contains("(?=a)"))
+            #expect(message.count < 200)
+        }
     }
 
     // The cases below are open in xgrammar. Each records a known issue until a vendored update
