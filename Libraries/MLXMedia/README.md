@@ -1,7 +1,7 @@
 # Using media in another Swift app
 
-Link the MLXMedia product from collm-lm. Add MLXLMCommon for chat types.
-Use the MLXAudioIntegration product for audio tasks. The upstream-based fork exposes this product through the separate Audio package.
+Link the MLXMedia product from this package. Add MLXLMCommon for chat types.
+Use the MLXAudioIntegration product for audio tasks. It comes from the separate package in the Audio folder.
 See Examples/MediaClient for a standalone SwiftPM consumer. Use Xcode on Apple silicon
 to build the app with the MLX Metal shaders. All checkpoint paths are caller-supplied.
 

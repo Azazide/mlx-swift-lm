@@ -125,7 +125,7 @@ struct Gemma4UnifiedTests {
 
         func markers(_ videos: [UserInput.Video], _ audios: [UserInput.Audio]) throws -> [String] {
             let message = Chat.Message.user("compare", videos: videos, audios: audios)
-            let raw = Gemma4MessageGenerator().generate(message: message)
+            let raw = Gemma4MessageGenerator(includesAudio: true).generate(message: message)
             let parts = try #require(raw["content"] as? [[String: String]])
             #expect(parts.last?["text"] == "compare")
             return parts.compactMap { $0["type"] }.filter { $0 != "text" }
@@ -166,6 +166,18 @@ struct Gemma4UnifiedTests {
         let audio = try #require(prepared.audio)
         #expect(audio.features.shape == [1, 3, 640])
         #expect(audio.features.sum().item(Float.self) == 641)
+    }
+
+    /// The base model has no audio input, so its prompt must not hold a marker for a clip.
+    @Test func baseProcessorLeavesAudioOutOfThePrompt() async throws {
+        let config = try JSONDecoder().decode(
+            Gemma4ProcessorConfiguration.self,
+            from: Data(#"{"processor_class":"Gemma4Processor"}"#.utf8))
+        let processor = Gemma4Processor(config, tokenizer: Gemma4UnifiedTestTokenizer())
+        let clip = UserInput.Audio.array(MLXArray.ones([640]).materialized())
+        let prepared = try await processor.prepare(
+            input: UserInput(chat: [.user("sound", audios: [clip])]))
+        #expect(prepared.text.tokens.asArray(Int.self) == [31, 2])
     }
 
     @Test func audioWithoutVideoKeepsLiteralVideoToken() async throws {

@@ -19,7 +19,7 @@ public actor TranscriptCache {
     private var generation: UInt64 = 0
     private var memory: [(Key, String)] = []
     private static let maxBytes = 128 * 1024
-    private static let threadField = "1.collm.thread"
+    private static let threadField = "1.mlx.thread"
 
     public init(capacity: Int = 64) {
         self.capacity = max(1, capacity)

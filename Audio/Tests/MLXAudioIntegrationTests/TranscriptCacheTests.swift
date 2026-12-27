@@ -43,7 +43,7 @@ struct TranscriptCacheTests {
         let data = try Data(contentsOf: file)
         let size = data.withUnsafeBytes { Int(UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))) }
         let header = try JSONSerialization.jsonObject(with: data[8..<(8 + size)]) as? [String: [String: String]]
-        #expect(header?["__metadata__"]?["1.collm.thread"] == "first")
+        #expect(header?["__metadata__"]?["1.mlx.thread"] == "first")
         #expect(header?["__metadata__"]?["codec"] == "lz4")
         #expect(data.count < text.utf8.count)
         print("ASR UTF8=\(text.utf8.count) payload=\(data.count - size - 8) record=\(data.count)")

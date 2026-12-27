@@ -2265,7 +2265,12 @@ extension Gemma4Unified: Gemma4BackboneProviding {
 // MARK: - Processor
 
 public struct Gemma4MessageGenerator: MessageGenerator {
-    public init() {}
+    /// Whether the messages carry their audio clips. Only the unified model hears audio.
+    private let includesAudio: Bool
+
+    public init(includesAudio: Bool = false) {
+        self.includesAudio = includesAudio
+    }
 
     // Match tracks in the order their PCM reaches the encoder. Missing or reordered
     // tracks must never cause a placeholder to consume the next video's audio.
@@ -2305,11 +2310,11 @@ public struct Gemma4MessageGenerator: MessageGenerator {
             ]
         } else {
             var parts = contentParts(for: message, layout: .imagesThenVideosThenText)
-            if let clips = videoParts(message),
+            if includesAudio, let clips = videoParts(message),
                 let first = parts.firstIndex(where: { $0["type"] == "video" })
             {
                 parts.replaceSubrange(first ..< first + message.videos.count, with: clips)
-            } else if !message.audios.isEmpty {
+            } else if includesAudio {
                 parts.insert(contentsOf: message.audios.map { _ in ["type": "audio"] }, at: 0)
             }
             dictionary = [
@@ -2984,7 +2989,7 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        let messages = Gemma4MessageGenerator().generate(
+        let messages = Gemma4MessageGenerator(includesAudio: true).generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
 
         var promptTokens = try tokenizer.applyChatTemplate(

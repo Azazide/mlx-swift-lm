@@ -14,6 +14,7 @@ let package = Package(
     ],
     products: [
         .library(name: "MLXMedia", targets: ["MLXMedia"]),
+        .library(name: "MLXModelCache", targets: ["MLXModelCache"]),
         .library(
             name: "MLXLLM",
             targets: ["MLXLLM"]),
