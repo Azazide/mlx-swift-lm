@@ -87,7 +87,10 @@ public struct UserInput: Sendable {
             case frames([VideoFrame])
         }
 
-        public var source: Source
+        public var source: Source {
+            didSet { soundtrackID = nil }
+        }
+        package var soundtrackID: UUID?
 
         public init(source: Source) {
             self.source = source
@@ -285,7 +288,10 @@ public struct UserInput: Sendable {
             case array(MaterializedArray)
         }
 
-        public var source: Source
+        public var source: Source {
+            didSet { soundtrackID = nil }
+        }
+        package var soundtrackID: UUID?
 
         public init(source: Source) {
             self.source = source

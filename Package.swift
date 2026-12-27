@@ -13,6 +13,7 @@ let package = Package(
         .visionOS(.v1),
     ],
     products: [
+        .library(name: "MLXMedia", targets: ["MLXMedia"]),
         .library(
             name: "MLXLLM",
             targets: ["MLXLLM"]),
@@ -81,6 +82,12 @@ let package = Package(
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
     ],
     targets: [
+        .target(name: "MLXModelCache", path: "Audio/Sources/MLXModelCache"),
+        .target(
+            name: "MLXMedia",
+            dependencies: ["MLXModelCache", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift")],
+            path: "Libraries/MLXMedia", exclude: ["README.md"]
+        ),
         .target(
             name: "MLXLLM",
             dependencies: [
@@ -191,6 +198,7 @@ let package = Package(
         .testTarget(
             name: "MLXLMTests",
             dependencies: [
+                "MLXMedia",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),

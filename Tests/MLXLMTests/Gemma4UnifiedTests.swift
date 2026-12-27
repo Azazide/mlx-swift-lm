@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -9,6 +10,7 @@ import Testing
 @testable import MLXVLM
 
 private struct Gemma4UnifiedTestTokenizer: Tokenizer {
+    var template: [Int]?
     let vocabularySize: Int = 64
     let bosToken: String? = nil
     let eosToken: String? = nil
@@ -17,7 +19,8 @@ private struct Gemma4UnifiedTestTokenizer: Tokenizer {
     let unknownTokenId: Int? = 0
 
     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-        [31, 2]
+        // Keep timestamps and spaces observable regardless of how encoding is chunked.
+        (addSpecialTokens ? [1] : []) + text.utf8.map { Int($0) }
     }
 
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
@@ -37,11 +40,147 @@ private struct Gemma4UnifiedTestTokenizer: Tokenizer {
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        [31, 2]
+        if let template { return template }
+        if let parts = messages.last?["content"] as? [[String: String]] {
+            let markers: [Int] = parts.compactMap { part in
+                switch part["type"] {
+                case "audio": return 30
+                case "video": return 29
+                default: return nil
+                }
+            }
+            return markers + [31, 2]
+        }
+        return [31, 2]
     }
 }
 
 struct Gemma4UnifiedTests {
+    @Test(arguments: [4, 280])
+    func nativeVideoFramesAndTimestamps(maxTokens: Int) async throws {
+        let data = Data(
+            """
+            {
+              "video_token_id": 29, "boi_token_id": 25, "eoi_token_id": 26,
+              "audio_token_id": 30, "boa_token_id": 27, "eoa_token_index": 28,
+              "patch_size": 2, "pooling_kernel_size": 2, "max_soft_tokens": \(maxTokens)
+            }
+            """.utf8)
+        let config = try JSONDecoder().decode(Gemma4UnifiedProcessorConfiguration.self, from: data)
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: Gemma4UnifiedTestTokenizer())
+        let image = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+        let clip = UserInput.Video.frames([
+            .init(image: .ciImage(image), timeStamp: .zero),
+            .init(image: .ciImage(image), timeStamp: CMTime(value: 639, timescale: 10)),
+        ])
+        let withSound = maxTokens == 280
+        let audio: [UserInput.Audio] =
+            withSound ? [.array(MLXArray.ones([641]).materialized())] : []
+        let input = UserInput(chat: [.user("describe", videos: [clip], audios: audio)])
+        let prepared = try await processor.prepare(input: input)
+        let video = try #require(prepared.video)
+        #expect(prepared.image == nil)
+        #expect(video.pixels.shape == [2, min(70, maxTokens), 48])
+        #expect(video.positionIds?.shape == [2, min(70, maxTokens), 2])
+        if withSound {
+            #expect(prepared.audio?.features.shape == [1, 2, 640])
+        }
+
+        // A square grid fits 8 × 8 valid tokens in a 70-slot frame. Padding has no marker.
+        let valid = maxTokens == 280 ? 64 : 4
+        let boundary = "\n\n".utf8.map { Int($0) }
+        var expected = withSound ? [27, 30, 30, 28] + boundary : []
+        for stamp in ["00:00 ", " 01:03 "] {
+            expected.append(contentsOf: stamp.utf8.map { Int($0) })
+            expected.append(25)
+            expected.append(contentsOf: repeatElement(29, count: valid))
+            expected.append(26)
+        }
+        expected += [31, 2]
+        #expect(prepared.text.tokens.asArray(Int.self) == expected)
+
+        if withSound {
+            // A template may already separate the two placeholders.
+            let separated = Gemma4UnifiedTestTokenizer(template: [30] + boundary + [29, 31, 2])
+            let replay = Gemma4UnifiedProcessor(config, tokenizer: separated)
+            let raw = UserInput(
+                prompt: .messages([["role": "user", "content": "describe"]]),
+                videos: [clip], audios: audio)
+            let repeated = try await replay.prepare(input: raw)
+            #expect(repeated.text.tokens.asArray(Int.self) == expected)
+        }
+    }
+
+    @Test func multipleMoviesKeepTheirOwnSoundtracks() throws {
+        let silent = UserInput.Video.frames([])
+        let recording = UserInput.Audio.array(MLXArray.ones([640]).materialized())
+        var first = silent
+        var second = silent
+        var a = recording
+        var b = recording
+        first.soundtrackID = UUID()
+        second.soundtrackID = UUID()
+        a.soundtrackID = first.soundtrackID
+        b.soundtrackID = second.soundtrackID
+
+        func markers(_ videos: [UserInput.Video], _ audios: [UserInput.Audio]) throws -> [String] {
+            let message = Chat.Message.user("compare", videos: videos, audios: audios)
+            let raw = Gemma4MessageGenerator().generate(message: message)
+            let parts = try #require(raw["content"] as? [[String: String]])
+            #expect(parts.last?["text"] == "compare")
+            return parts.compactMap { $0["type"] }.filter { $0 != "text" }
+        }
+
+        #expect(try markers([silent, first], [a]) == ["video", "audio", "video"])
+        #expect(try markers([first, second], [a, b]) == ["audio", "video", "audio", "video"])
+        #expect(
+            try markers([first, silent], [a, recording]) == ["audio", "video", "audio", "video"])
+        #expect(try markers([first, second], [b, a]) == ["audio", "audio", "video", "video"])
+        #expect(try markers([first], [a]) == ["audio", "video"])
+
+        first.source = silent.source
+        b.source = recording.source
+        #expect(first.soundtrackID == nil)
+        #expect(b.soundtrackID == nil)
+    }
+
+    @Test func rejectsEmptyVideo() async throws {
+        let data = Data(#"{"video_token_id":29}"#.utf8)
+        let config = try JSONDecoder().decode(Gemma4UnifiedProcessorConfiguration.self, from: data)
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: Gemma4UnifiedTestTokenizer())
+        let input = UserInput(chat: [.user("describe", videos: [.frames([])])])
+        await #expect(throws: VLMError.self) {
+            _ = try await processor.prepare(input: input)
+        }
+    }
+
+    @Test func rawAudioFramesAndMarkers() async throws {
+        let data = Data(#"{"audio_token_id":30,"boa_token_id":27,"eoa_token_index":28}"#.utf8)
+        let config = try JSONDecoder().decode(Gemma4UnifiedProcessorConfiguration.self, from: data)
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: Gemma4UnifiedTestTokenizer())
+        let first = MLXArray.ones([641]).materialized()
+        let second = MLXArray.zeros([1]).materialized()
+        let input = UserInput(chat: [.user("sound", audios: [.array(first), .array(second)])])
+        let prepared = try await processor.prepare(input: input)
+        #expect(prepared.text.tokens.asArray(Int.self) == [27, 30, 30, 28, 27, 30, 28, 31, 2])
+        let audio = try #require(prepared.audio)
+        #expect(audio.features.shape == [1, 3, 640])
+        #expect(audio.features.sum().item(Float.self) == 641)
+    }
+
+    @Test func audioWithoutVideoKeepsLiteralVideoToken() async throws {
+        let data = Data(
+            #"{"audio_token_id":30,"boa_token_id":27,"eoa_token_index":28,"video_token_id":29}"#
+                .utf8)
+        let config = try JSONDecoder().decode(Gemma4UnifiedProcessorConfiguration.self, from: data)
+        let tokenizer = Gemma4UnifiedTestTokenizer(template: [30, 29, 2])
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: tokenizer)
+        let audio = UserInput.Audio.array(MLXArray.ones([640]).materialized())
+        let input = UserInput(chat: [.user("<|video|>", audios: [audio])])
+        let prepared = try await processor.prepare(input: input)
+        #expect(prepared.text.tokens.asArray(Int.self) == [27, 30, 28, 29, 2])
+    }
+
     private func decodeConfig(_ json: String) throws -> Gemma4UnifiedConfiguration {
         try JSONDecoder.json5().decode(Gemma4UnifiedConfiguration.self, from: Data(json.utf8))
     }
@@ -189,6 +328,28 @@ struct Gemma4UnifiedTests {
         #expect(input.image?.pixels.shape == [1, 4, 48])
         #expect(input.image?.positionIds?.shape == [1, 4, 2])
         #expect(input.text.tokens.asArray(Int32.self) == [28, 31, 31, 31, 31, 29, 2])
+    }
+
+    @Test func imageMarkersMatchAttachments() async throws {
+        let data = Data(
+            #"{"image_token_id":31,"boi_token_id":28,"eoi_token_id":29,"max_soft_tokens":1}"#.utf8)
+        let config = try JSONDecoder().decode(Gemma4UnifiedProcessorConfiguration.self, from: data)
+        let image = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
+        let input = UserInput(prompt: "describe", images: [.ciImage(image), .ciImage(image)])
+        for markers in [[31, 2], [31, 31, 31, 2]] {
+            let tokenizer = Gemma4UnifiedTestTokenizer(template: markers)
+            let processor = Gemma4UnifiedProcessor(config, tokenizer: tokenizer)
+            await #expect(throws: VLMError.self) {
+                _ = try await processor.prepare(input: input)
+            }
+        }
+
+        let tokenizer = Gemma4UnifiedTestTokenizer(template: [31, 31, 2])
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: tokenizer)
+        let prepared = try await processor.prepare(input: input)
+        #expect(prepared.text.tokens.asArray(Int.self) == [28, 31, 29, 28, 31, 29, 2])
+        let text = try await processor.prepare(input: UserInput(prompt: "<|image|><|image|>"))
+        #expect(text.text.tokens.asArray(Int.self) == [31, 31, 2])
     }
 
     @Test("Gemma4 Unified processor resizes images into max soft-token budget")

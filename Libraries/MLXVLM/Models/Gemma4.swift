@@ -1,4 +1,5 @@
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -263,6 +264,10 @@ private func gemma4CompactPrefixRows(features: MLXArray, validMask: MLXArray) ->
 // MARK: - Configuration
 
 public struct Gemma4TextConfiguration: Codable, Sendable {
+    fileprivate static func isUnified(_ type: String) -> Bool {
+        type == "gemma4_unified_text" || type == "gemma4_unified"
+    }
+
     public let modelType: String
     public let hiddenSize: Int
     public let hiddenLayers: Int
@@ -329,7 +334,7 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         modelType =
             try c.decodeIfPresent(String.self, forKey: CodingKeys.modelType) ?? "gemma4_text"
-        let isUnified = modelType == "gemma4_unified_text" || modelType == "gemma4_unified"
+        let isUnified = Self.isUnified(modelType)
         hiddenSize =
             try c.decodeIfPresent(Int.self, forKey: CodingKeys.hiddenSize)
             ?? (isUnified ? 3840 : 1536)
@@ -1081,8 +1086,10 @@ final class Gemma4TextBackbone: Module {
             let tokenTypeIds = tokenTypeIds.map {
                 $0.ndim == 1 ? $0.expandedDimensions(axis: 0) : $0
             }
-            let hasAudioTokens =
-                if let tokenTypeIds {
+            // Unified keeps each visual block bidirectional in sliding layers even with audio.
+            let unified = Gemma4TextConfiguration.isUnified(config.modelType)
+            let audioDisablesOverlay =
+                if !unified, let tokenTypeIds {
                     (tokenTypeIds .== 3).asType(.int32).sum().item(Int.self) > 0
                 } else {
                     false
@@ -1098,7 +1105,7 @@ final class Gemma4TextBackbone: Module {
                 config.useBidirectionalAttention == "vision"
                 && tokenTypeIds != nil
                 && hasVisualTokens
-                && !hasAudioTokens
+                && !audioDisablesOverlay
                 && h0.dim(1) > 1
 
             let fullCache =
@@ -1106,7 +1113,7 @@ final class Gemma4TextBackbone: Module {
             let slidingCache =
                 firstSlidingCacheIdx < localCache.count ? localCache[firstSlidingCacheIdx] : nil
             fullMask = createAttentionMask(
-                h: h0, cache: fullCache, returnArray: useBidirectionalVision)
+                h: h0, cache: fullCache, returnArray: useBidirectionalVision && !unified)
             slidingMask = createAttentionMask(
                 h: h0,
                 cache: slidingCache,
@@ -1114,13 +1121,15 @@ final class Gemma4TextBackbone: Module {
                 returnArray: useBidirectionalVision
             )
             if useBidirectionalVision, let tokenTypeIds {
-                fullMask = gemma4ApplyBlockwiseBidirectionalOverlay(
-                    fullMask,
-                    tokenTypeIds: tokenTypeIds,
-                    sequenceLength: h0.dim(1),
-                    cacheOffset: fullCache?.offset ?? 0,
-                    windowSize: nil
-                )
+                if !unified {
+                    fullMask = gemma4ApplyBlockwiseBidirectionalOverlay(
+                        fullMask,
+                        tokenTypeIds: tokenTypeIds,
+                        sequenceLength: h0.dim(1),
+                        cacheOffset: fullCache?.offset ?? 0,
+                        windowSize: nil
+                    )
+                }
                 slidingMask = gemma4ApplyBlockwiseBidirectionalOverlay(
                     slidingMask,
                     tokenTypeIds: tokenTypeIds,
@@ -2258,6 +2267,35 @@ extension Gemma4Unified: Gemma4BackboneProviding {
 public struct Gemma4MessageGenerator: MessageGenerator {
     public init() {}
 
+    // Match tracks in the order their PCM reaches the encoder. Missing or reordered
+    // tracks must never cause a placeholder to consume the next video's audio.
+    private func videoParts(_ message: Chat.Message) -> [[String: String]]? {
+        guard message.videos.count > 1, message.audios.contains(where: { $0.soundtrackID != nil })
+        else { return nil }
+        var parts = [[String: String]]()
+        var audio = message.audios[...]
+        for (index, video) in message.videos.enumerated() {
+            while let first = audio.first, first.soundtrackID == nil {
+                parts.append(["type": "audio"])
+                audio.removeFirst()
+            }
+            let number = index + 1
+            if let id = video.soundtrackID, audio.first?.soundtrackID == id {
+                parts.append(["type": "text", "text": "[Video \(number): soundtrack]"])
+                parts.append(["type": "audio"])
+                parts.append(["type": "text", "text": "[Video \(number): frames]"])
+                audio.removeFirst()
+            } else {
+                parts.append(["type": "text", "text": "[Video \(number): frames only]"])
+            }
+            parts.append(["type": "video"])
+            parts.append(["type": "text", "text": "[End of video \(number)]"])
+        }
+        guard audio.allSatisfy({ $0.soundtrackID == nil }) else { return nil }
+        parts.append(contentsOf: audio.map { _ in ["type": "audio"] })
+        return parts
+    }
+
     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
         var dictionary: MLXLMCommon.Message
         if message.role == .system {
@@ -2266,9 +2304,17 @@ public struct Gemma4MessageGenerator: MessageGenerator {
                 "content": message.content,
             ]
         } else {
+            var parts = contentParts(for: message, layout: .imagesThenVideosThenText)
+            if let clips = videoParts(message),
+                let first = parts.firstIndex(where: { $0["type"] == "video" })
+            {
+                parts.replaceSubrange(first ..< first + message.videos.count, with: clips)
+            } else if !message.audios.isEmpty {
+                parts.insert(contentsOf: message.audios.map { _ in ["type": "audio"] }, at: 0)
+            }
             dictionary = [
                 "role": message.role.rawValue,
-                "content": contentParts(for: message, layout: .imagesThenVideosThenText),
+                "content": parts,
             ]
         }
         addReasoning(to: &dictionary, for: message)
@@ -2647,6 +2693,8 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
     public let size: Gemma3ProcessorConfiguration.ImageSize?
     public let imageTokenId: Int
     public let audioTokenId: Int
+    public let boaTokenId: Int?
+    public let eoaTokenId: Int?
     public let videoTokenId: Int?
     public let boiTokenId: Int
     public let eoiTokenId: Int?
@@ -2700,6 +2748,9 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
         case numSoftTokens = "num_soft_tokens"
         case size
         case imageTokenId = "image_token_id"
+        case boaTokenId = "boa_token_id"
+        case eoaTokenId = "eoa_token_id"
+        case eoaTokenIndex = "eoa_token_index"
         case audioTokenId = "audio_token_id"
         case videoTokenId = "video_token_id"
         case boiTokenId = "boi_token_id"
@@ -2767,6 +2818,10 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
                 Gemma3ProcessorConfiguration.ImageSize.self, forKey: CodingKeys.size)
             ?? imageProcessor?.size
         imageTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.imageTokenId) ?? 258_880
+        boaTokenId = try c.decodeIfPresent(Int.self, forKey: .boaTokenId)
+        eoaTokenId =
+            try c.decodeIfPresent(Int.self, forKey: .eoaTokenId)
+            ?? c.decodeIfPresent(Int.self, forKey: .eoaTokenIndex)
         audioTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.audioTokenId) ?? 258_881
         videoTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.videoTokenId) ?? 258_884
         boiTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.boiTokenId) ?? 255_999
@@ -2788,10 +2843,15 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
     }
 
     public func aspectRatioPreservingSize(for imageSize: CGSize) throws -> CGSize {
+        try aspectRatioPreservingSize(for: imageSize, budget: maxSoftTokens)
+    }
+
+    fileprivate func aspectRatioPreservingSize(for imageSize: CGSize, budget: Int) throws -> CGSize
+    {
         let width = max(1, Int(ceil(imageSize.width)))
         let height = max(1, Int(ceil(imageSize.height)))
         let sideMultiple = max(1, patchSize * poolingKernelSize)
-        let maxTokens = max(1, maxSoftTokens)
+        let maxTokens = max(1, budget)
 
         let targetPixels = Double(maxTokens * sideMultiple * sideMultiple)
         let resizeFactor = sqrt(targetPixels / Double(width * height))
@@ -2832,13 +2892,13 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         self.tokenizer = tokenizer
     }
 
-    private func patchify(_ pixelValues: MLXArray) -> (MLXArray, MLXArray, Int, THW) {
+    private func patchify(_ pixelValues: MLXArray, budget: Int) -> (MLXArray, MLXArray, Int, THW) {
         let channels = pixelValues.dim(1)
         let height = pixelValues.dim(2)
         let width = pixelValues.dim(3)
         let patchHeight = height / config.modelPatchSize
         let patchWidth = width / config.modelPatchSize
-        let realCount = min(patchHeight * patchWidth, config.maxSoftTokens)
+        let realCount = min(patchHeight * patchWidth, budget)
         let patchDim = config.modelPatchSize * config.modelPatchSize * channels
 
         var patches = pixelValues.reshaped(
@@ -2848,12 +2908,12 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         if realCount < patches.dim(0) {
             patches = patches[..<realCount, 0...]
         }
-        if realCount < config.maxSoftTokens {
-            patches = padded(patches, widths: [.init((0, config.maxSoftTokens - realCount)), 0])
+        if realCount < budget {
+            patches = padded(patches, widths: [.init((0, budget - realCount)), 0])
         }
 
         var positionValues: [Int32] = []
-        positionValues.reserveCapacity(config.maxSoftTokens * 2)
+        positionValues.reserveCapacity(budget * 2)
         var emitted = 0
         for y in 0 ..< patchHeight {
             for x in 0 ..< patchWidth where emitted < realCount {
@@ -2862,12 +2922,12 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 emitted += 1
             }
         }
-        while emitted < config.maxSoftTokens {
+        while emitted < budget {
             positionValues.append(-1)
             positionValues.append(-1)
             emitted += 1
         }
-        let positions = MLXArray(positionValues, [config.maxSoftTokens, 2])
+        let positions = MLXArray(positionValues, [budget, 2])
         return (patches, positions, realCount, THW(1, height, width))
     }
 
@@ -2907,7 +2967,8 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 .asType(pixelValues.dtype)
                 pixelValues = (pixelValues - mean) / std
             }
-            let (patches, positions, tokenCount, frame) = patchify(pixelValues)
+            let (patches, positions, tokenCount, frame) = patchify(
+                pixelValues, budget: config.maxSoftTokens)
             patchRows.append(patches)
             positionRows.append(positions)
             tokenCounts.append(tokenCount)
@@ -2930,7 +2991,13 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
             messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
 
-        if input.images.isEmpty {
+        let processedAudio = try await prepareAudio(input, tokens: &promptTokens)
+        if !input.images.isEmpty,
+            promptTokens.count(where: { $0 == config.imageTokenId }) != input.images.count
+        {
+            throw VLMError.processing("Missing or inconsistent image markers")
+        }
+        if input.images.isEmpty && input.videos.isEmpty && processedAudio == nil {
             // No mask: one unpadded sequence needs none, and a mask stops prompt-cache reuse.
             return LMInput(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0))
         }
@@ -2953,10 +3020,7 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 promptTokens.count + imageData.tokenCounts.reduce(0, +))
             for token in promptTokens {
                 if token == config.imageTokenId {
-                    let count =
-                        imageIndex < imageData.tokenCounts.count
-                        ? imageData.tokenCounts[imageIndex]
-                        : config.imageSeqLength
+                    let count = imageData.tokenCounts[imageIndex]
                     expandedTokens.append(config.boiTokenId)
                     expandedTokens.append(
                         contentsOf: Array(repeating: config.imageTokenId, count: count))
@@ -2971,8 +3035,141 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
             promptTokens = expandedTokens
         }
 
+        let video = try await prepareVideos(
+            input.videos, processing: input.processing, tokens: &promptTokens)
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        return LMInput(text: .init(tokens: promptArray), image: processedImage)
+        return LMInput(
+            text: .init(tokens: promptArray), image: processedImage, video: video,
+            audio: processedAudio)
+    }
+
+    private func prepareVideos(
+        _ videos: [UserInput.Video], processing: UserInput.Processing?, tokens: inout [Int]
+    ) async throws -> LMInput.ProcessedVideo? {
+        guard !videos.isEmpty else { return nil }
+        guard let marker = config.videoTokenId, let end = config.eoiTokenId,
+            tokens.filter({ $0 == marker }).count == videos.count,
+            config.maxSoftTokens > 0, config.modelPatchSize > 0,
+            config.patchSize > 0, config.poolingKernelSize > 0,
+            config.modelPatchSize / config.patchSize == config.poolingKernelSize,
+            config.modelPatchSize % config.patchSize == 0, config.modelPatchSize <= 256
+        else { throw VLMError.processing("Invalid Gemma 4 video configuration or markers") }
+
+        // The unified video processor uses up to 70 raw patches per frame, with no image normalization.
+        let budget = min(70, config.maxSoftTokens)
+        func resize(_ frame: VideoFrame) throws -> VideoFrame {
+            let image = try frame.image.asCIImage()
+            guard image.extent.width > 0, image.extent.height > 0,
+                image.extent.width <= 65536, image.extent.height <= 65536
+            else { throw VLMError.processing("Invalid video frame dimensions") }
+            let target = try config.aspectRatioPreservingSize(
+                for: image.extent.size, budget: budget)
+            let pixels = MediaProcessing.resampleBicubic(image.toSRGB(), to: target)
+            return VideoFrame(image: .ciImage(pixels), timeStamp: frame.timeStamp)
+        }
+
+        var pixels = [MLXArray]()
+        var positions = [MLXArray]()
+        var shapes = [THW]()
+        var expanded = [Int]()
+        var clipIndex = 0
+        for token in tokens {
+            guard token == marker else {
+                expanded.append(token)
+                continue
+            }
+            let video = videos[clipIndex]
+            clipIndex += 1
+            var first = true
+            func appendFrame(_ array: MLXArray, time: CMTime) throws {
+                try Task.checkCancellation()
+                guard time.seconds.isFinite, time.seconds >= 0, time.seconds < Double(Int32.max)
+                else { throw VLMError.processing("Invalid video timestamp") }
+                let seconds = Int(time.seconds)
+                let stamp = String(format: "%02d:%02d ", seconds / 60, seconds % 60)
+                let (row, ids, count, shape) = patchify(array, budget: budget)
+                pixels.append(row)
+                positions.append(ids)
+                shapes.append(shape)
+                expanded += tokenizer.encode(
+                    text: (first ? "" : " ") + stamp, addSpecialTokens: false)
+                expanded.append(config.boiTokenId)
+                expanded.append(contentsOf: repeatElement(marker, count: count))
+                expanded.append(end)
+                first = false
+            }
+            if case .frames(let frames) = video.source {
+                // These are already sampled. Resampling loses the last frame on short clips.
+                guard frames.count <= 32 else {
+                    throw VLMError.processing("Expected up to 32 video frames")
+                }
+                for frame in frames {
+                    try Task.checkCancellation()
+                    try appendFrame(
+                        resize(frame).image.asCIImage().asMLXArray(), time: frame.timeStamp)
+                }
+            } else {
+                let sampled = try await MediaProcessing.asProcessedSequence(
+                    video, processing: processing?.video ?? .init(), maxFrames: 32,
+                    frameProcessing: resize)
+                for (array, time) in zip(sampled.frames, sampled.timestamps) {
+                    try appendFrame(array, time: time)
+                }
+            }
+            guard !first else { throw VLMError.processing("No video frames") }
+        }
+        tokens = expanded
+        return .init(pixels: stacked(pixels), positionIds: stacked(positions), frames: shapes)
+    }
+
+    private func prepareAudio(_ input: UserInput, tokens: inout [Int]) async throws
+        -> LMInput.ProcessedAudio?
+    {
+        let clips = input.audios
+        guard !clips.isEmpty else { return nil }
+        guard config.audioMsPerToken == 40,
+            let start = config.boaTokenId ?? tokenizer.convertTokenToId("<|audio>"),
+            let end = config.eoaTokenId ?? tokenizer.convertTokenToId("<audio|>"),
+            start != end, start != tokenizer.unknownTokenId, end != tokenizer.unknownTokenId,
+            tokens.filter({ $0 == config.audioTokenId }).count == clips.count
+        else { throw VLMError.processing("Missing or inconsistent audio markers") }
+        var processing = UserInput.AudioProcessing()
+        processing.sampleRate = 16000
+        var frames = [Float]()
+        var counts = [Int]()
+        for clip in clips {
+            try Task.checkCancellation()
+            let samples = try await clip.asMLXArray(processing: processing)
+            guard samples.ndim == 1, samples.size > 0, samples.size <= 480000,
+                (samples.size + 639) / 640 <= config.audioSeqLength
+            else { throw VLMError.processing("Expected at most 30 seconds of mono 16 kHz audio") }
+            let pcm = samples.asArray(Float.self)
+            guard pcm.allSatisfy({ $0.isFinite }) else { throw VLMError.processing("Invalid PCM") }
+            let count = (pcm.count + 639) / 640
+            counts.append(count)
+            frames.append(contentsOf: pcm)
+            frames.append(contentsOf: repeatElement(0, count: count * 640 - pcm.count))
+        }
+        var expanded = [Int]()
+        var index = 0
+        for (offset, token) in tokens.enumerated() {
+            if token == config.audioTokenId {
+                expanded.append(start)
+                expanded.append(contentsOf: repeatElement(token, count: counts[index]))
+                expanded.append(end)
+                // The chat template can place the first frame's timestamp against the soundtrack.
+                if !input.videos.isEmpty, offset + 1 < tokens.count,
+                    tokens[offset + 1] == config.videoTokenId
+                {
+                    expanded += tokenizer.encode(text: "\n\n", addSpecialTokens: false)
+                }
+                index += 1
+            } else {
+                expanded.append(token)
+            }
+        }
+        tokens = expanded
+        return .init(features: MLXArray(frames).reshaped(1, -1, 640))
     }
 }
 
