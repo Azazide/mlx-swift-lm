@@ -413,7 +413,9 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
 
     /// `[frames, featureSize]` features of the frames that hold only real samples.
     func features(samples: MLXArray) -> MLXArray {
-        let samples = samples[..<min(samples.dim(0), Self.maximumSampleCount)].asType(.float32)
+        let prefix = samples[..<min(samples.dim(0), Self.maximumSampleCount)]
+        let floats = prefix.asType(.float32)
+        let samples = prefix.dtype == .int16 ? floats / Float(32768) : floats
         // Semicausal padding centres the first frame on the first sample.
         let padded = concatenated([MLXArray.zeros([frameLength / 2]), samples])
         // Each reference frame spans one sample more than it transforms.
@@ -563,6 +565,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
     public typealias Modality = EmbeddingModality
     /// Media keeps its own budget: video samples one frame per second, at most 32, without
     /// the audio track; audio is mono and keeps its first 30 seconds.
+    /// Audio arrays contain 16 kHz mono samples as normalized floats or signed 16-bit PCM.
     public typealias Input = EmbeddingInput
     public typealias Task = EmbeddingTask
 

@@ -801,6 +801,24 @@ struct EmbeddingGemma2Tests {
         expectClose(features, Self.tinyLogMelReference, atol: 1e-4, reducedAtol: 1e-2)
     }
 
+    @Test
+    func logMelFeaturesMatchForPCMAndWAV() async throws {
+        let directory = try Self.processorDirectory(
+            #"{"feature_extractor":{"feature_size":128,"sampling_rate":16000,"frame_length":320,"hop_length":160,"fft_length":512,"min_frequency":0.0,"max_frequency":8000.0,"mel_floor":0.001,"preemphasis":0.0,"input_scale_factor":1.0,"per_bin_mean":null,"per_bin_stddev":null}}"#
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let processor = try EmbeddingGemma2AudioProcessor(directory: directory)
+        let pcm = (0 ..< 4096).map { Int16(truncatingIfNeeded: $0 * 7919) }
+        let file = directory.appending(component: "clip.wav")
+        try wavData(pcm).write(to: file)
+        let wav = try await processor.features(for: .url(file))
+        let floats = MLXArray(pcm.map { Float($0) / 32768 }).materialized()
+        let normalized = try await processor.features(for: .array(floats))
+        let integers = try await processor.features(for: .array(MLXArray(pcm).materialized()))
+        #expect(arrayEqual(wav, normalized).item(Bool.self))
+        #expect(arrayEqual(integers, normalized).item(Bool.self))
+    }
+
     /// Frame counts of the reference mask, which keeps the first 480,000 samples and
     /// only frames of real samples.
     @Test
