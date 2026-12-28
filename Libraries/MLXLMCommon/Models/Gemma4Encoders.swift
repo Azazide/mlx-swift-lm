@@ -945,15 +945,15 @@ final class Gemma4AudioAttention: Module {
     /// Overlapping key and value context windows, strided by the chunk size:
     /// `[B, H, blocks, context, D]`.
     private func contextBlocks(_ x: MLXArray, blockCount: Int) -> MLXArray {
+        // The last window ends at the final padded position. Earlier windows
+        // share their overlapping samples instead of gathering a copy per block.
+        let tail = blockCount * chunkSize - x.dim(1)
         let padded = MLX.padded(
-            x, widths: [0, .init((pastHorizon, futureHorizon + chunkSize - 1)), 0, 0])
-        let starts = MLXArray(Array(stride(from: 0, to: blockCount * chunkSize, by: chunkSize)))
-            .expandedDimensions(axis: -1)
-        let offsets = MLXArray(0 ..< contextSize)
-        let indices = (starts + offsets).flattened().asType(.int32)
-        return padded.take(indices, axis: 1)
-            .reshaped(x.dim(0), blockCount, contextSize, heads, headDim)
-            .transposed(0, 3, 1, 2, 4)
+            x, widths: [0, .init((pastHorizon, futureHorizon + tail)), 0, 0])
+        let width = heads * headDim
+        return asStrided(
+            padded, [x.dim(0), heads, blockCount, contextSize, headDim],
+            strides: [padded.dim(1) * width, headDim, chunkSize * width, width, 1])
     }
 
     /// Relative position shift for blocked attention (reference `_rel_shift`).

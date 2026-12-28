@@ -732,8 +732,7 @@ struct EmbeddingGemma2Tests {
         ],
     ]
 
-    @Test(arguments: [0, 2])
-    func audioTowerMatchesTransformersReference(futureContext: Int) throws {
+    private static func tinyAudioTower(futureContext: Int) throws -> Gemma4AudioModel {
         let config = try JSONDecoder().decode(
             Gemma4AudioConfiguration.self,
             from: Data(Self.tinyAudioConfig(futureContext: futureContext).utf8))
@@ -746,12 +745,35 @@ struct EmbeddingGemma2Tests {
             weights[key] = MLXArray(key.hasSuffix("_min") ? -bound : bound)
         }
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+        return model
+    }
+
+    @Test(arguments: [0, 2])
+    func audioTowerMatchesTransformersReference(futureContext: Int) throws {
+        let model = try Self.tinyAudioTower(futureContext: futureContext)
         let mel = MLXArray((0 ..< 41 * 8).map { Float($0 % 13 - 6) * 0.07 }, [1, 41, 8])
         let output = model(mel)
         try MLX.checkedEval(output)
         #expect(output.shape == [1, 11, 8])
         let expected = try #require(Self.tinyAudioReference[futureContext])
         expectClose(output, expected, atol: 1e-5, reducedAtol: 1e-2)
+    }
+
+    @Test(arguments: [0, 2])
+    func batchedAudioWindowsMatchEachClipAlone(futureContext: Int) throws {
+        let model = try Self.tinyAudioTower(futureContext: futureContext)
+        // Test an incomplete last chunk and a sequence ending on a chunk boundary.
+        for frames in [41, 48] {
+            let clips = (0 ..< 2).map { index in
+                let values = (0 ..< frames * 8).map { Float(($0 + index * 7) % 13 - 6) * 0.07 }
+                return MLXArray(values, [1, frames, 8])
+            }
+            let batched = model(concatenated(clips))
+            let alone = concatenated(clips.map { model($0) })
+            try MLX.checkedEval(batched, alone)
+            #expect(batched.shape == [2, (frames + 3) / 4, 8])
+            expectClose(batched, alone, atol: 1e-5, reducedAtol: 1e-2)
+        }
     }
 
     /// Writes `processor_config.json` into a new temporary directory.
