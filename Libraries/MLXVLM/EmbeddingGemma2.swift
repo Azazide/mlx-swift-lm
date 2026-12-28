@@ -262,9 +262,12 @@ package struct EmbeddingGemma2VideoProcessor: Sendable {
         }
         let (range, nominalRate) = try await track.load(.timeRange, .nominalFrameRate)
         let frameRate = Double(nominalRate)
-        guard frameRate > 0 else { throw EmbeddingGemma2Embedding.Error.invalidMedia }
+        guard frameRate > 0, frameRate.isFinite,
+            let frameCount = Int(exactly: (range.duration.seconds * frameRate).rounded()),
+            frameCount > 0
+        else { throw EmbeddingGemma2Embedding.Error.invalidMedia }
         let indices = Self.sampledIndices(
-            frameCount: Int((range.duration.seconds * frameRate).rounded()),
+            frameCount: frameCount,
             frameRate: frameRate, framesPerSecond: framesPerSecond, maximumFrames: maximumFrames)
 
         let generator = AVAssetImageGenerator(asset: asset)
@@ -296,17 +299,32 @@ package struct EmbeddingGemma2VideoProcessor: Sendable {
     static func sampledIndices(
         frameCount: Int, frameRate: Double?, framesPerSecond: Double, maximumFrames: Int
     ) -> [Int] {
-        var indices = Array(0 ..< frameCount)
-        if let frameRate, frameCount > 0 {
-            let step = frameRate / framesPerSecond
-            let count = max(1, Int(Double(frameCount) / frameRate * framesPerSecond))
-            indices = (0 ..< count).map { min(frameCount - 1, Int(Double($0) * step)) }
+        guard frameCount > 0, maximumFrames > 0 else { return [] }
+
+        // Compute only the positions that survive the cap. Keep the two
+        // truncations separate so fractional rates select the same frames.
+        let count: Int
+        let stride: Double
+        if let frameRate {
+            guard frameRate > 0, frameRate.isFinite, framesPerSecond > 0,
+                let candidates = Int(
+                    exactly: (Double(frameCount) / frameRate * framesPerSecond).rounded(.down))
+            else { return [] }
+            count = max(1, candidates)
+            stride = frameRate / framesPerSecond
+        } else {
+            count = frameCount
+            stride = 1
         }
-        guard indices.count > maximumFrames else { return indices }
-        let step = Double(indices.count - 1) / Double(max(maximumFrames - 1, 1))
-        return (0 ..< maximumFrames).map { position in
-            position > 0 && position == maximumFrames - 1
-                ? indices[indices.count - 1] : indices[Int(Double(position) * step)]
+
+        let size = min(count, maximumFrames)
+        if size == 1 { return [0] }
+        let step = Double(count - 1) / Double(size - 1)
+        return (0 ..< size).map { position in
+            let index = position == size - 1 ? count - 1 : Int(Double(position) * step)
+            guard frameRate != nil else { return index }
+            let frame = Double(index) * stride
+            return frame >= Double(frameCount) ? frameCount - 1 : Int(frame)
         }
     }
 }

@@ -820,6 +820,25 @@ struct EmbeddingGemma2Tests {
     /// Expected indices come from the reference `sample_frames`: one frame per second, at
     /// most 32; decoded frames without a frame rate keep every frame before the cap.
     @Test
+    func videoSamplingCapsCandidatePositionsBeforeExpandingThem() {
+        func sample(_ count: Int, _ rate: Double?, _ fps: Double, _ limit: Int) -> [Int] {
+            EmbeddingGemma2VideoProcessor.sampledIndices(
+                frameCount: count, frameRate: rate, framesPerSecond: fps, maximumFrames: limit)
+        }
+
+        #expect(sample(0, 30, 1, 32).isEmpty)
+        #expect(sample(5, 24, 1, 1) == [0])
+        #expect(sample(5, nil, 1, 1) == [0])
+        #expect(sample(3, 1, 2, 5) == [0, 0, 1, 1, 2])
+        #expect(sample(10, 2.5, 1, 3) == [0, 2, 7])
+        #expect(sample(1_000_000, nil, 1, 3) == [0, 499_999, 999_999])
+        #expect(sample(1_000_000, 25, 1, 3) == [0, 499_975, 999_975])
+        #expect(sample(10, 0, 1, 3).isEmpty)
+        #expect(sample(10, .infinity, 1, 3).isEmpty)
+        #expect(sample(10, 1, .infinity, 3).isEmpty)
+    }
+
+    @Test
     func videoSamplingFollowsTheReference() {
         let cases: [(frames: Int, rate: Double?, expected: [Int])] = [
             (300, 30, [0, 30, 60, 90, 120, 150, 180, 210, 240, 270]),
