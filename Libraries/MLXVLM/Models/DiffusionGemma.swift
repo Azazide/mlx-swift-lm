@@ -221,7 +221,7 @@ public final class DiffusionGemma: Module, VLMModel, BlockDiffusionLanguageModel
                 inputIds .== config.imageTokenId
             }
         let embeddingIds = MLX.where(scatterMask, MLXArray(config.imageTokenId), inputIds)
-        var inputsEmbeds = diffusionCore.inputEmbeddings(inputIds: embeddingIds)
+        let inputsEmbeds = diffusionCore.inputEmbeddings(inputIds: embeddingIds)
 
         guard
             let visionFeatures = orderedVisionFeatures(
@@ -233,21 +233,13 @@ public final class DiffusionGemma: Module, VLMModel, BlockDiffusionLanguageModel
         else {
             return inputsEmbeds
         }
-        let expectedImageTokens = scatterMask.asType(.int32).sum().item(Int.self)
-
-        if expectedImageTokens != visionFeatures.dim(0) {
-            throw DiffusionGemmaVLMError.imageTokenCountMismatch(
-                expectedVisionTokens: visionFeatures.dim(0),
-                actualPromptTokens: expectedImageTokens)
+        return try gemma4ScatterRows(
+            into: inputsEmbeds, mask: scatterMask,
+            features: visionFeatures.asType(inputsEmbeds.dtype)
+        ) {
+            DiffusionGemmaVLMError.imageTokenCountMismatch(
+                expectedVisionTokens: $0, actualPromptTokens: $1)
         }
-
-        var imageMaskExpanded = expandedDimensions(scatterMask, axis: -1)
-        imageMaskExpanded = broadcast(imageMaskExpanded, to: inputsEmbeds.shape)
-        inputsEmbeds = gemma4MaskedScatter(
-            inputTensor: inputsEmbeds,
-            mask: imageMaskExpanded,
-            source: visionFeatures.asType(inputsEmbeds.dtype))
-        return inputsEmbeds
     }
 
     public func prepareDiffusion(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws {

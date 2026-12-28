@@ -51,29 +51,27 @@ func gemma4DefaultTextRopeParameters() -> [String: [String: StringOrNumber]] {
     ]
 }
 
-func gemma4MaskedScatter(
-    inputTensor: MLXArray, mask: MLXArray, source: MLXArray
-) -> MLXArray {
-    let flattenedInput = inputTensor.flattened()
-    let flattenedMask = mask.flattened().asArray(Bool.self)
-    let flattenedSource = source.flattened()
-
-    let targetIndices = flattenedMask.enumerated().compactMap { idx, value in
-        value ? Int32(idx) : nil
+// Each placeholder receives a complete embedding. Gather one index per
+// token without broadcasting the mask over thousands of hidden dimensions.
+func gemma4ScatterRows(
+    into input: MLXArray, mask: MLXArray, features: MLXArray,
+    mismatch: (_ featureTokens: Int, _ promptTokens: Int) -> Error
+) throws -> MLXArray {
+    guard let width = input.shape.last, width > 0, features.shape.last == width,
+        mask.size == input.size / width, mask.size <= Int(Int32.max)
+    else {
+        throw VLMError.processing("Incompatible Gemma 4 token mask or embedding width.")
     }
-    guard !targetIndices.isEmpty else {
-        return inputTensor
+    let indices = mask.asArray(Bool.self).enumerated().compactMap { i, selected in
+        selected ? Int32(i) : nil
     }
+    let count = features.size / width
+    guard count == indices.count else { throw mismatch(count, indices.count) }
+    guard count > 0 else { return input }
 
-    guard flattenedSource.dim(0) == targetIndices.count else {
-        fatalError(
-            "Masked scatter shape mismatch. source=\(flattenedSource.dim(0)) mask=\(targetIndices.count)"
-        )
-    }
-
-    let result = flattenedInput
-    result[MLXArray(targetIndices, [targetIndices.count])] = flattenedSource
-    return result.reshaped(inputTensor.shape)
+    let rows = input.reshaped(-1, width)
+    rows[MLXArray(indices)] = features.reshaped(count, width)
+    return rows.reshaped(input.shape)
 }
 
 /// Module-internal — also consumed by `Gemma4Assistant.swift`.
@@ -1516,22 +1514,12 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
             imageFeatures = embedVision(imageFeatures)
             imageFeatures = imageFeatures.asType(inputsEmbeds.dtype)
 
-            let imageMask = inputIds .== config.imageTokenId
-            let expectedImageTokens = imageMask.asType(.int32).sum().item(Int.self)
-
-            if expectedImageTokens != imageFeatures.dim(1) {
-                throw Gemma4Error.multimodalTokenCountMismatch(
-                    kind: "image", featureTokens: imageFeatures.dim(1),
-                    promptTokens: expectedImageTokens)
+            inputsEmbeds = try gemma4ScatterRows(
+                into: inputsEmbeds, mask: inputIds .== config.imageTokenId, features: imageFeatures
+            ) { features, tokens in
+                Gemma4Error.multimodalTokenCountMismatch(
+                    kind: "image", featureTokens: features, promptTokens: tokens)
             }
-
-            var imageMaskExpanded = expandedDimensions(imageMask, axis: -1)
-            imageMaskExpanded = broadcast(imageMaskExpanded, to: inputsEmbeds.shape)
-            inputsEmbeds = gemma4MaskedScatter(
-                inputTensor: inputsEmbeds,
-                mask: imageMaskExpanded,
-                source: imageFeatures
-            )
         }
 
         // Gemma 4 has no separate video encoder — each video frame runs through the
@@ -1567,18 +1555,12 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
         features = features[0..., 0 ..< cap, 0...]
         features = features.asType(inputsEmbeds.dtype)
 
-        let producedTokens = features.dim(0) * features.dim(1)
-        let tokenMask = inputIds .== tokenId
-        let expectedTokens = tokenMask.asType(.int32).sum().item(Int.self)
-        if expectedTokens != producedTokens {
-            throw Gemma4Error.multimodalTokenCountMismatch(
-                kind: "video", featureTokens: producedTokens, promptTokens: expectedTokens)
+        return try gemma4ScatterRows(
+            into: inputsEmbeds, mask: inputIds .== tokenId, features: features
+        ) {
+            Gemma4Error.multimodalTokenCountMismatch(
+                kind: "video", featureTokens: $0, promptTokens: $1)
         }
-
-        var maskExpanded = expandedDimensions(tokenMask, axis: -1)
-        maskExpanded = broadcast(maskExpanded, to: inputsEmbeds.shape)
-        return gemma4MaskedScatter(
-            inputTensor: inputsEmbeds, mask: maskExpanded, source: features)
     }
 
     /// A warm `cache` must not end inside an image's soft tokens: the cached tokens
@@ -1981,19 +1963,13 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
         guard let tokenId, let features else {
             return inputEmbeds
         }
-        let tokenMask = inputIds .== tokenId
-        let expectedTokens = tokenMask.asType(.int32).sum().item(Int.self)
-        guard expectedTokens == features.dim(0) else {
-            throw Gemma4Error.multimodalTokenCountMismatch(
-                kind: kind, featureTokens: features.dim(0), promptTokens: expectedTokens)
+        return try gemma4ScatterRows(
+            into: inputEmbeds, mask: inputIds .== tokenId,
+            features: features.asType(inputEmbeds.dtype)
+        ) {
+            Gemma4Error.multimodalTokenCountMismatch(
+                kind: kind, featureTokens: $0, promptTokens: $1)
         }
-        var expandedMask = expandedDimensions(tokenMask, axis: -1)
-        expandedMask = broadcast(expandedMask, to: inputEmbeds.shape)
-        return gemma4MaskedScatter(
-            inputTensor: inputEmbeds,
-            mask: expandedMask,
-            source: features.asType(inputEmbeds.dtype)
-        )
     }
 
     /// Embeddings, per-layer inputs and token types for a multimodal `input`, shared by

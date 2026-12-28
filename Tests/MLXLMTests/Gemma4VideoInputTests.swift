@@ -19,6 +19,46 @@ import Testing
 
 struct Gemma4VideoInputTests {
 
+    @Test func scatterPreservesBatchOrderAndSkipsFramePadding() throws {
+        let input = MLXArray(0 ..< 24, [2, 4, 3]).asType(.float16)
+        let mask = MLXArray([false, true, true, false, true, false, false, true], [2, 4])
+        let frames = MLXArray(100 ..< 118, [2, 3, 3]).asType(.float16)
+        let result = try gemma4ScatterRows(
+            into: input, mask: mask, features: frames[0..., ..<2, 0...]
+        ) { _, _ in VLMError.processing("Unexpected mismatch") }
+        #expect(result.shape == input.shape)
+        #expect(result.dtype == input.dtype)
+        #expect(
+            result.asArray(Int32.self) == [
+                0, 1, 2, 100, 101, 102, 103, 104, 105, 9, 10, 11,
+                109, 110, 111, 15, 16, 17, 18, 19, 20, 112, 113, 114,
+            ])
+        #expect(input.asArray(Int32.self) == Array(Int32(0) ..< 24))
+    }
+
+    @Test func scatterChecksTokenCountBeforeUpdatingEmbeddings() throws {
+        let input = MLXArray.ones([1, 4, 8])
+        let mask = MLXArray([false, false, false, false])
+        let empty = try gemma4ScatterRows(
+            into: input, mask: mask, features: MLXArray.zeros([0, 8])
+        ) { _, _ in VLMError.processing("Unexpected mismatch") }
+        #expect(empty.asArray(Float.self) == input.asArray(Float.self))
+        for invalid in [MLXArray(0), MLXArray.ones([1, 4]), MLXArray.zeros([0, 0])] {
+            #expect(
+                throws: VLMError.processing("Incompatible Gemma 4 token mask or embedding width.")
+            ) {
+                try gemma4ScatterRows(into: input, mask: mask, features: invalid) { _, _ in
+                    VLMError.processing("Unexpected token count check")
+                }
+            }
+        }
+        #expect(throws: VLMError.processing("2/0")) {
+            try gemma4ScatterRows(into: input, mask: mask, features: MLXArray.ones([2, 8])) {
+                VLMError.processing("\($0)/\($1)")
+            }
+        }
+    }
+
     /// `Gemma4Configuration` decodes `video_token_id` when present and leaves it nil
     /// otherwise (older text+vision checkpoints keep working unchanged).
     @Test("Gemma4Configuration decodes video_token_id")
