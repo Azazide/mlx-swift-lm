@@ -26,13 +26,30 @@ extension UserInput.Audio {
         switch source {
         case .url(let url):
             #if canImport(AVFoundation)
+            try Task.checkCancellation()
+            guard processing.sampleRate.isFinite, processing.sampleRate > 0,
+                let channels = AVAudioChannelCount(exactly: processing.channels), channels > 0
+            else {
+                throw UserInputError.unableToLoad(url)
+            }
+            let limit: Int
+            if let frames = processing.maximumFrames {
+                guard frames > 0, frames <= Int.max / processing.channels else {
+                    throw UserInputError.unableToLoad(url)
+                }
+                limit = frames * processing.channels
+            } else {
+                limit = Int.max
+            }
             let samples: [Float]
             if let file = try? AVAudioFile(forReading: url) {
-                samples = try Self.decode(file, url: url, processing: processing)
+                samples = try Self.decode(file, url: url, processing: processing, limit: limit)
             } else {
                 // Containers Core Audio cannot open, such as movies.
-                samples = try await Self.decodeWithAssetReader(url, processing: processing)
+                samples = try await Self.decodeWithAssetReader(
+                    url, processing: processing, limit: limit)
             }
+            try Task.checkCancellation()
             return MLXArray(samples).materialized()
             #else
             fatalError("Audio processing is not supported on this platform.")
@@ -47,7 +64,7 @@ extension UserInput.Audio {
     /// Decodes with AVAudioFile and AVAudioConverter. Unlike AVAssetReader, these do not
     /// start the CoreAudio HAL, which can block on a microphone TCC check on headless hosts.
     private static func decode(
-        _ file: AVAudioFile, url: URL, processing: UserInput.AudioProcessing
+        _ file: AVAudioFile, url: URL, processing: UserInput.AudioProcessing, limit: Int
     ) throws -> [Float] {
         let channels = AVAudioChannelCount(processing.channels)
         guard
@@ -71,14 +88,17 @@ extension UserInput.Audio {
 
         let ratio = target.sampleRate / source.sampleRate
         var result: [Float] = []
-        result.reserveCapacity(
-            Int((Double(file.length) * ratio).rounded(.up)) * Int(target.channelCount))
+        let estimate = (Double(file.length) * ratio).rounded(.up) * Double(channels)
+        if let count = Int(exactly: estimate) {
+            result.reserveCapacity(min(count, limit))
+        }
 
         if source.sampleRate == target.sampleRate, source.channelCount == 1, channels == 1 {
-            while file.framePosition < file.length {
+            while file.framePosition < file.length, result.count < limit {
+                try Task.checkCancellation()
                 try file.read(into: input, frameCount: chunkFrames)
                 guard input.frameLength > 0 else { break }
-                appendSamples(of: input, to: &result)
+                appendSamples(of: input, to: &result, limit: limit)
             }
             return result
         }
@@ -88,12 +108,15 @@ extension UserInput.Audio {
         }
         converter.downmix = true
 
-        let capacity = AVAudioFrameCount((Double(chunkFrames) * ratio).rounded(.up)) + 1024
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+        let capacity = (Double(chunkFrames) * ratio).rounded(.up) + 1024
+        guard let frames = AVAudioFrameCount(exactly: capacity),
+            let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: frames)
+        else {
             throw UserInputError.unableToLoad(url)
         }
         var readError: Error?
         while true {
+            try Task.checkCancellation()
             var error: NSError?
             let status = converter.convert(to: output, error: &error) { _, inputStatus in
                 do {
@@ -115,10 +138,10 @@ extension UserInput.Audio {
             }
             if let readError { throw readError }
             if let error { throw error }
-            appendSamples(of: output, to: &result)
+            appendSamples(of: output, to: &result, limit: limit)
             switch status {
             case .haveData:
-                continue
+                if result.count == limit { return result }
             case .endOfStream, .inputRanDry:
                 return result
             case .error:
@@ -130,14 +153,17 @@ extension UserInput.Audio {
     }
 
     /// Appends the interleaved float samples of `buffer` to `result`.
-    private static func appendSamples(of buffer: AVAudioPCMBuffer, to result: inout [Float]) {
+    private static func appendSamples(
+        of buffer: AVAudioPCMBuffer, to result: inout [Float], limit: Int
+    ) {
         guard let data = buffer.floatChannelData else { return }
         let count = Int(buffer.frameLength) * Int(buffer.format.channelCount)
-        result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: count))
+        let kept = min(count, limit - result.count)
+        result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: kept))
     }
 
     private static func decodeWithAssetReader(
-        _ url: URL, processing: UserInput.AudioProcessing
+        _ url: URL, processing: UserInput.AudioProcessing, limit: Int
     ) async throws -> [Float] {
         let asset = AVURLAsset(url: url)
 
@@ -158,17 +184,31 @@ extension UserInput.Audio {
         let reader = try AVAssetReader(asset: asset)
         reader.add(output)
         reader.startReading()
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+        }
 
         var samples: [Float] = []
 
         while let sampleBuffer = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
             guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
 
-            let byteCount = CMBlockBufferGetDataLength(blockBuffer)
-            var chunk = [Float](repeating: 0, count: byteCount / MemoryLayout<Float>.size)
-            CMBlockBufferCopyDataBytes(
-                blockBuffer, atOffset: 0, dataLength: byteCount, destination: &chunk)
-            samples.append(contentsOf: chunk)
+            let stride = MemoryLayout<Float>.size
+            let length = CMBlockBufferGetDataLength(blockBuffer)
+            guard length.isMultiple(of: stride) else { throw UserInputError.unableToLoad(url) }
+            let count = min(length / stride, limit - samples.count)
+            guard count > 0 else { continue }
+            let offset = samples.count
+            samples.append(contentsOf: repeatElement(0, count: count))
+            try samples.withUnsafeMutableBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { throw UserInputError.unableToLoad(url) }
+                let status = CMBlockBufferCopyDataBytes(
+                    blockBuffer, atOffset: 0, dataLength: count * stride,
+                    destination: base.advanced(by: offset))
+                guard status == kCMBlockBufferNoErr else { throw UserInputError.unableToLoad(url) }
+            }
+            if samples.count == limit { return samples }
         }
 
         guard reader.status == .completed else {

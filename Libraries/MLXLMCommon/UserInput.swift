@@ -421,6 +421,10 @@ public struct UserInput: Sendable {
         /// Audio format
         public var audioFormat: AudioFormat = .linearPCM
 
+        /// File frames to keep at the target sample rate. Models with a fixed
+        /// audio window can stop decoding once they have enough samples.
+        package var maximumFrames: Int?
+
         public init() {
         }
     }

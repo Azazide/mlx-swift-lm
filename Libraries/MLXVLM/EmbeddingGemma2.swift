@@ -401,6 +401,7 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
         case .url(let url):
             var processing = UserInput.AudioProcessing()
             processing.sampleRate = Double(sampleRate)
+            processing.maximumFrames = Self.maximumSampleCount
             // A new value, not the caller's, crosses into the concurrent decoder.
             samples = try await UserInput.Audio.url(url).asMLXArray(processing: processing)
         }

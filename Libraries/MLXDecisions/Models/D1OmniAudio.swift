@@ -103,6 +103,7 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
     case .url(let url):
         var processing = UserInput.AudioProcessing()
         processing.sampleRate = Double(D1OmniMelFrontend.sampleRate)
+        processing.maximumFrames = D1OmniMelFrontend.maximumSamples
         let samples: MLXArray
         do {
             // A new value, not the caller's, crosses into the concurrent decoder.

@@ -5,8 +5,9 @@ import AVFoundation
 import Darwin
 import Foundation
 import MLX
-import MLXLMCommon
 import Testing
+
+@testable import MLXLMCommon
 
 /// Audio files decode a chunk at a time. The samples must match a conversion of the
 /// whole file in one pass.
@@ -120,6 +121,60 @@ struct AudioDecodeTests {
 
         #expect(decoded.count == 40_000)
         #expect(decoded == reference)
+    }
+
+    @Test
+    func frameLimitTakesAnExactPrefixAfterConversion() async throws {
+        for (rate, channels, target) in [(16_000.0, 1, 1), (44_100.0, 2, 1), (48_000.0, 2, 2)] {
+            let url = try Self.writeTone(
+                seconds: 3.5, sampleRate: rate, channels: AVAudioChannelCount(channels))
+            defer { try? FileManager.default.removeItem(at: url) }
+            var processing = UserInput.AudioProcessing()
+            processing.sampleRate = 16_000
+            processing.channels = target
+            let full = try await Self.decode(url, processing: processing)
+
+            for limit in [1, 17_321, 64_000] {
+                processing.maximumFrames = limit
+                let prefix = try await Self.decode(url, processing: processing)
+                let expected = full.prefix(limit * target)
+                #expect(prefix.count == expected.count)
+                #expect(prefix.elementsEqual(expected))
+            }
+        }
+    }
+
+    @Test
+    func invalidOutputFormatThrowsBeforeDecoding() async throws {
+        let url = try Self.writeTone(seconds: 0.25, sampleRate: 16_000, channels: 1)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        for (rate, channels) in [(Double.nan, 1), (16_000.0, -1), (0, 1), (16_000, 0)] {
+            var processing = UserInput.AudioProcessing()
+            processing.sampleRate = rate
+            processing.channels = channels
+            await #expect(throws: UserInputError.self) {
+                try await Self.decode(url, processing: processing)
+            }
+        }
+    }
+
+    @Test
+    func cancelledFileDecodeDoesNotProduceSamples() async throws {
+        let url = try Self.writeTone(seconds: 0.25, sampleRate: 16_000, channels: 1)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let decode = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            var processing = UserInput.AudioProcessing()
+            processing.sampleRate = 16_000
+            return try await Self.decode(url, processing: processing)
+        }
+        do {
+            _ = try await decode.value
+            Issue.record("Audio decoding ignored cancellation")
+        } catch is CancellationError {
+        }
     }
 
     private static func footprint() -> UInt64 {
